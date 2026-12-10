@@ -51,6 +51,38 @@ function extractOnline(event) {
   return 0;
 }
 
+/**
+ * 从一批事件里提取「实时在线人数」更新项。
+ *
+ * **为什么要有这个共享函数**：看板（``/dashboard/``）的在线人数只认后端实时
+ * 下发的 ``onlineUpdates``，而事件有两个来源——
+ *
+ * - 外部转发过来的（``POST /api/events`` → ``server.ingest()``）；
+ * - 本地抓取到的（``monitor.onEvent`` → ``app.js`` 里直接广播）。
+ *
+ * 两处都得带上 ``onlineUpdates``，否则本地抓到的在线人数永远传不到看板，
+ * 表现为「平台标签的实时在线人数不刷新」。
+ *
+ * @param {Array<object>} list 事件数组（已归一化、带 ``online`` 字段）
+ * @param {number} [now] 时间戳，缺省取当前时间
+ * @returns {Array<{platform: string, room: string, online: number, updatedAt: number}>}
+ */
+function buildOnlineUpdates(list, now = Date.now()) {
+  const updates = [];
+  for (const event of Array.isArray(list) ? list : []) {
+    if (!event || typeof event !== "object") continue;
+    const online = Number(event.online) || 0;
+    if (online <= 0) continue;
+    updates.push({
+      platform: String(event.platform || ""),
+      room: event.room || "",
+      online,
+      updatedAt: now,
+    });
+  }
+  return updates;
+}
+
 /** 默认保留的历史条数：导出功能需要缓存，默认给足。 */
 const MAX_EVENTS = 10000;
 
@@ -199,6 +231,25 @@ class EventStore {
     return rooms;
   }
 
+  /**
+   * 当前所有房间的实时在线人数。
+   *
+   * 用于给新连接的前端补一份现值：前端刷新页面后不必等到下一次人数上报
+   * 才显示数字（这些值只存在内存里，重启后台即失效，仍属「实时」）。
+   */
+  onlineUpdates() {
+    const updates = [];
+    for (const info of this.roomOnline.values()) {
+      updates.push({
+        platform: info.platform,
+        room: info.room,
+        online: info.online,
+        updatedAt: info.updatedAt,
+      });
+    }
+    return updates;
+  }
+
   /** 汇总统计，供前端渲染平台标签与状态栏。 */
   stats() {
     const platforms = [];
@@ -242,4 +293,11 @@ function toSet(value) {
   );
 }
 
-module.exports = { EventStore, PLATFORMS, MAX_EVENTS, isViewerNotice, extractOnline };
+module.exports = {
+  EventStore,
+  PLATFORMS,
+  MAX_EVENTS,
+  isViewerNotice,
+  extractOnline,
+  buildOnlineUpdates,
+};

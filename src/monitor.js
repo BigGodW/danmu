@@ -42,12 +42,18 @@ class RoomState {
 
 class Monitor {
   /**
-   * @param {{config: object, roomStore: RoomStore, onEvent: Function}} options
+   * @param {{config: object, roomStore: RoomStore, onEvent: Function, onRoomStopped?: Function}} options
    */
   constructor(options = {}) {
     this.config = options.config;
     this.roomStore = options.roomStore || new RoomStore(options.roomsFile);
     this.onEvent = options.onEvent || (() => {});
+    /**
+     * 房间被停止时的回调（转发器据此清掉该房间已排队的消息）。
+     * @param {string} platform 平台
+     * @param {string} room 房间号
+     */
+    this.onRoomStopped = options.onRoomStopped || (() => {});
     /** key -> RoomState */
     this.states = new Map();
   }
@@ -203,7 +209,19 @@ class Monitor {
     state.status = "stopped";
     state.fetcher = null;
     this.states.delete(stateKey);
+    // 通知上层：这个房间已经停了，排队待发的消息不要再发出去。
+    // 抓取器在 stop() 里已置停止标记，之后不会再产生新事件，所以清一次就够。
+    this._notifyRoomStopped(key, String(room || ""));
     return { ok: true, stopped: true };
+  }
+
+  /** 通知上层某个房间已停止。 */
+  _notifyRoomStopped(platform, room) {
+    try {
+      this.onRoomStopped(platform, room);
+    } catch (err) {
+      console.warn(`[monitor] 停止 ${platform}/${room} 后的清理失败：${err.message}`);
+    }
   }
 
   /** 启动所有已启用的房间。 */

@@ -25,12 +25,27 @@ npm start
 
 首次启动会自动生成 `config.json` 与 `rooms.json`，房间在管理页里添加即可。
 
+### 看板的「实时在线人数」
+
+平台标签上的在线人数来自后端**实时推送**的 `onlineUpdates`，两个来源都会推：
+
+- 本机抓取到的事件（`src/app.js` 里的 `monitor.onEvent` → `server.broadcast`）；
+- 外部转发进来的事件（`POST /api/events` → `src/server.js` 里的 `ingest`）。
+
+两边共用 `src/store.js` 的 `buildOnlineUpdates()`：只要事件带 `online > 0`，
+就会连同 `{platform, room, online, updatedAt}` 一起广播，前端按房间覆盖当前值，
+平台标签显示的是该平台各房间人数之和。
+
+前端连接时会先收到一份 `history`，其中带上了当前各房间的人数（只存在内存里，
+后台重启即失效），所以**刷新页面后不用等下一次人数上报就有数字**；
+`DELETE /api/clear` 会把人数一起清掉，等下一次人数上报再恢复。
+
 ## 常用命令
 
 ```bash
 npm start              # 启动后台
 npm run dev            # 带 --watch 的开发模式
-npm test               # 单元测试（60 项）
+npm test               # 单元测试（101 项）
 npm run test:browser   # 浏览器冒烟测试（真实 Chromium 跑一遍完整链路）
 npm run build:web      # 重新构建 Vue 看板
 npm run electron       # Electron 开发模式（不打包，直接起窗口）
@@ -56,7 +71,7 @@ npm run build:dir    # 只产出解包目录 dist/win-unpacked/（验证用，�
 
 | 项 | 源码运行 | 打包后 |
 | --- | --- | --- |
-| 数据目录 | 项目根目录 | `%APPDATA%\弹幕聚合后台\data`（可写，装到 Program Files 也没问题） |
+| 数据目录 | 项目根目录 | `%APPDATA%\node-danmu\data`（可写，装到 Program Files 也没问题） |
 | 静态资源 | 直接读文件 | 在 `app.asar` 里，`public/`、`web/dist/` 由 `src/resources.js` 解析 |
 | 浏览器 | Playwright 自带 Chromium 优先 | **系统 Edge 优先**，其次 Chrome（都不在则提示装 Chromium） |
 | 端口 | 固定 8787 | 8787 被占用时自动顺延，最多试 50 个 |
@@ -64,6 +79,28 @@ npm run build:dir    # 只产出解包目录 dist/win-unpacked/（验证用，�
 浏览器回退顺序是 **Edge → Chrome**，不能反：本机实测 Edge 可用而 Chrome 未安装。
 `src/platforms/browser.js` 的 `resolveBrowserChannels()` 负责挑选：
 检测到 Playwright 自带 Chromium 就用自带的，否则依次尝试系统浏览器。
+
+#### ⚠️ 快手登录态不会自动跨「源码 / 打包」共享
+
+数据目录分开意味着：**源码版扫码登录得到的 cookie / kww 不会出现在打包版里**。
+而快手的弹幕**必须**登录才能抓（匿名请求 `websocketinfo` 恒返回 `result=2`），
+所以打包版首次运行会表现为「exe 版获取失败，npm start 正常」。
+
+两种解决方式：
+
+1. **管理页手动导入**（推荐）：设置 → 快手登录态 → 填源码项目目录 → 点「导入快手凭据」。
+   也可以直接调接口：
+   ```bash
+   curl -X POST http://127.0.0.1:8787/api/kuaishou/import-credentials \
+     -H "Content-Type: application/json" \
+     -d '{"dir":"E:\\直播弹幕项目\\node-danmu"}'
+   ```
+   导入后**重启快手房间**生效（凭据在房间启动时读取）。
+2. **在打包版里重新扫码登录**：程序检测到没有登录态时会自动拉起浏览器，
+   扫一次码即可，凭据会写进打包版自己的数据目录。
+
+启动时也会自动尝试从源码目录 / exe 同级目录导入已有凭据（仅在完全没有凭据时，
+不会覆盖已有的登录态）。
 
 ### 打包注意事项
 
@@ -83,6 +120,23 @@ node tools/kuaishou-debug.js <房间号>   # 逐段诊断：liveStreamId → fee
 node tools/kuaishou-rooms.js [个数]      # 列出在播房间，标出哪些能拉到评论
 node tools/kuaishou-probe.js <房间号>   # 探针：对比 Node 侧与浏览器页面的请求差异
 node tools/kuaishou-e2e.js <房间号> [端口] [秒数]   # 端到端：验证事件是否流入服务
+```
+
+### 诊断脚本（视频号）
+
+```bash
+node tools/wechat-latency.js [秒数]   # 延迟实测：端到端 / 队列等待 / 响应到达间隔
+node tools/wechat-probe.js [秒数]     # 抓请求与响应，列出真实出现的消息类型与字段
+```
+
+两个脚本都复用 `src/platforms/wechat.js` 的抓取器本体，登录态与配置读 `config.json` 的 `wechat` 段；
+需要先在有头浏览器里扫码登录一次。
+
+配置里的浏览器 profile 正被运行中的实例占用时（Chromium 的用户目录是独占的），
+可以复制一份 profile 用环境变量指过去，避免打断正在跑的实例：
+
+```bash
+WECHAT_USER_DATA_DIR=/tmp/wx-profile node tools/wechat-probe.js 60
 ```
 
 ## 目录结构
@@ -195,6 +249,62 @@ node-danmu/
   `login.html` 与 `/platform/live/liveBuild` 之间反复重定向。
 - 在线人数取 `curOnlineCount` / `liveInfo.onlineCnt`（旧字段名 `watchingCount` 仅作兼容）。
 
+#### 延迟优化（弹幕秒级到达的关键）
+
+早期实现用「每 300ms 轮询一次响应队列」，实测**弹幕排队等待中位 144ms、p90 2.3s、最大 8.7s**，
+延迟主要来自客户端调度而不是网络（响应 body 读取中位仅 1ms）。现在改成：
+
+- **响应到达即解析**：Playwright 的 `response` 回调里立刻 `response.json()`，解析好的
+  载荷入队，不再等到主循环再去读 body（避免一个慢 body 堵住后面所有消息）。
+- **事件驱动唤醒**：主循环 `await _waitForData()`，新数据入队时直接唤醒等待者，
+  不再有 300ms 的固定空转。实测端到端（body 读完 → 事件派发）中位 **1ms**、最大 **1ms**。
+- 非 200 的响应直接丢弃，不再读取 body。
+
+剩余延迟来自服务端节奏本身：该接口不是严格长轮询，实测响应到达间隔中位 43ms、
+p90 1051ms、最大 4.7s，这是延迟下限。
+
+#### 协议字段（抓包实测 + 对齐 https://github.com/fire4nt/wxlivespy）
+
+| 事件 | 来源字段 |
+| --- | --- |
+| 评论 | `msgList`，`type=1` |
+| 进场 | `msgList`，`type=10005` |
+| 礼物 / 连击礼物 / 点赞 / 等级提升 | `appMsgList`，`msgType=20009` / `20013` / `20006` / `20031` |
+| 点赞播报 | `appMsgList`，`msgType=20122`，`payload.wording`（如「赞了直播100次」） |
+| 位置分享 | `appMsgList`，`msgType=20035`，`payload.location`（`city` / `poiName`） |
+| 分享给好友 | `appMsgList`，`msgType=20123`，`payload.friend_username` |
+| 礼物名 | `payload.content`（另兜 `reward_product_name` 等字段） |
+| 礼物金额 | `payload.reward_amount_in_wecoin` |
+| 连击次数 | `payload.combo_product_count` |
+| 等级变化 | `payload.from_level` / `payload.to_level` |
+| 实时在线人数 | `data.curOnlineCount` / `liveInfo.onlineCnt`（取两者较大值） |
+| 累计观看人数 | `data.curParticipantCount` |
+| 点赞总数 | `data.curLikeCnt` / `liveInfo.likeCnt` |
+| 开播状态 | `liveInfo.liveStatus`（1 直播中 / 2 已结束），仅在变化时上报 `status` 事件 |
+| 累计打赏 | `liveInfo.rewardTotalAmountInWecoin`，仅在变化时上报 `stats` 事件 |
+| 主播信息 | `liveInfo.nickname` / `headUrl` / `liveId` / `startTime` |
+
+**在线人数要持续上报**：看板的在线人数是**实时推送**的，没有历史兜底，人数长时间不变时
+新打开的看板会显示 0。所以这里是「人数变了立即上报 + 没变也每 30 秒重发一次」
+（间隔可用 `wechat.online_report_interval` 配置，单位毫秒）。人数播报带
+`extra.viewer_notice`，远端看板默认不在弹幕流里显示，只更新平台标签上的在线人数。
+
+**不转发无关紧要的系统消息**：`status` / `system` / `error` 三类事件本来就不转发；
+另外事件可以自带 `extra.forward_exclude = true` 标记「本机可见但不转发」——
+视频号的「点赞总数」统计就是这样处理的，本机看板看得见，公开看板不会被它刷屏。
+
+**未知类型不再静默丢弃**：遇到没处理过的 `msgList` / `appMsgList` 类型时，
+会本机上报一条 `system` 事件（每种类型只报一次）说明类型号与字段摘要，
+方便识别新协议；`system` 事件不参与转发。视频号的 `templateInfoList`
+（运营通知、推广位、资源更新等）属于系统信息，不解析、不上报。
+
+**用户身份关联**：视频号的用户有两个标识——跨场次稳定的 `decoded_openid`
+（在 `clientMsgId` 里，形如 `..._o9hHn5apfw...`）和本场次的 `username`
+（形如 `v8_0600...@flstranger`）。礼物、点赞、分享这类 `appMsgList` 消息
+**只有** `username`，所以抓取器会缓存「`username` → `decoded_openid` / 昵称」的
+对应关系，这些消息到达时反查，让礼物事件和评论事件指向同一个用户。
+缓存按直播场次（`liveId`）隔离并限制在 5000 条以内。
+
 ## 转发到其它后台
 
 设置里打开「转发」，填入目标后台的 `POST /api/events` 地址即可；也可直接在 `config.json` 里写：
@@ -211,6 +321,14 @@ node-danmu/
 转发走异步队列，失败只计数不打断抓取，后台恢复后自动重连。
 `status` / `system` / `error` 三类事件只用于本机排查，不会转发出去污染公开看板。
 
+**「停止监听」立即生效**：点了停止之后
+
+- 抓取器不再派发任何事件（停止请求到达时正在解析的那几条也会被丢弃）；
+- 转发队列里已排队的该房间消息会一起丢掉，不会再发到后台。
+
+所以停止后服务器不会再收到这个房间的弹幕。丢弃条数记在 `GET /api/settings` 的
+`forward.stats.purged` 里。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -218,7 +336,7 @@ node-danmu/
 | `PORT` | `8787` | 监听端口（Electron 模式下被占用会自动顺延） |
 | `HOST` | `0.0.0.0` | 监听地址（Electron 模式固定 `127.0.0.1`，仅本机可访问） |
 | `MAX_EVENTS` | `10000` | 历史缓冲条数（导出依赖它） |
-| `DATA_DIR` | 项目根目录 | 配置与房间文件所在目录（Electron 打包模式用 `%APPDATA%\弹幕聚合后台\data`） |
+| `DATA_DIR` | 项目根目录 | 配置与房间文件所在目录（Electron 打包模式用 `%APPDATA%\node-danmu\data`） |
 
 ## 与 Python 版的差异
 

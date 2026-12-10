@@ -17,9 +17,10 @@ const fs = require("fs");
 
 const { Config } = require("./config");
 const { RoomStore } = require("./rooms");
-const { EventStore } = require("./store");
+const { EventStore, buildOnlineUpdates } = require("./store");
 const { Monitor } = require("./monitor");
 const { buildForwarder, DEFAULT_FORWARD_URL } = require("./forwarder");
+const { readCredentialsFrom, writeCredentialsFile } = require("./credentials");
 const { createServer } = require("./server");
 
 /** 项目根目录（源码运行时 = 本文件的上一级）。 */
@@ -75,6 +76,85 @@ function readHistoryLimit() {
 }
 
 /**
+ * 迁移快手登录凭据。
+ *
+ * **背景**：打包版与源码版的数据目录是分开的——
+ *
+ * - 源码运行时用项目根目录；
+ * - 打包后用 ``userData/data``（装到 Program Files 写不进去）。
+ *
+ * 于是源码版扫码登录得到的 cookie / kww 不会出现在打包版的数据目录里，
+ * 打包版启动时就是「未登录」状态。而快手的弹幕**必须**登录才能抓
+ * （匿名请求 ``websocketinfo`` 恒返回 ``result=2``），于是表现为
+ * 「exe 版获取失败，npm start 正常」。
+ *
+ * 这里做一次性迁移：打包版首次启动、且自己没有凭据时，
+ * 从源码目录（或 exe 同级的旧数据目录）导入已有的快手凭据。
+ *
+ * 只在**自己完全没有凭据**时才导入，不覆盖用户已有的登录态。
+ *
+ * @param {object} options
+ * @param {Config} options.config 配置容器
+ * @param {string} options.dataDir 当前数据目录
+ * @param {string} options.baseDir 源码根目录
+ * @param {boolean} [options.quiet] 不打印日志
+ */
+function migrateKuaishouCredentials(options = {}) {
+  const { config, dataDir, baseDir, quiet } = options;
+  const ks = config.section("kuaishou");
+  const credsFile = ks.creds_file || path.join(dataDir, "ks_creds.json");
+
+  // 已经有可用凭据就不动
+  const hasCookie = String(ks.cookie || "").trim();
+  const hasKww = String(ks.kww || "").trim();
+  if (hasCookie && hasKww) return false;
+  if (fs.existsSync(credsFile)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(credsFile, "utf-8"));
+      if (String((data && data.cookie) || "").trim() && String((data && data.kww) || "").trim()) {
+        return false;
+      }
+    } catch {
+      /* 损坏的凭据文件按「没有凭据」处理 */
+    }
+  }
+
+  // 候选来源：源码根目录、exe 同级目录、它们的上一级
+  const candidates = [
+    path.join(baseDir, "ks_creds.json"),
+    path.join(baseDir, "config.json"),
+  ];
+  const exeDir = path.dirname(process.execPath);
+  candidates.push(path.join(exeDir, "ks_creds.json"), path.join(exeDir, "config.json"));
+  candidates.push(path.join(exeDir, "data", "ks_creds.json"));
+  candidates.push(path.join(exeDir, "data", "config.json"));
+
+  for (const candidate of candidates) {
+    // 不从自己身上导入
+    if (path.resolve(candidate) === path.resolve(credsFile)) continue;
+    if (!fs.existsSync(candidate)) continue;
+
+    const creds = readCredentialsFrom(candidate);
+    if (!creds.cookie || !creds.kww) continue;
+
+    config.set("kuaishou.cookie", creds.cookie);
+    config.set("kuaishou.kww", creds.kww);
+    config.set("kuaishou.creds_file", credsFile);
+    if (creds.user_agent) config.set("kuaishou.room_user_agent", creds.user_agent);
+
+    // 凭据文件也落一份，保证下次启动直接可用
+    writeCredentialsFile(credsFile, creds);
+
+    config.save();
+    if (!quiet) {
+      console.log(`[init] 已从 ${candidate} 导入快手登录凭据`);
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * 启动应用。
  *
  * @param {object} [options]
@@ -87,7 +167,12 @@ function readHistoryLimit() {
  */
 async function startApp(options = {}) {
   const dataDir = path.resolve(options.dataDir || process.env.DATA_DIR || BASE_DIR);
-  const port = Number(options.port || process.env.PORT || 8787);
+  // 端口 0 表示「由系统分配临时端口」（测试用），不能被 || 当成未设置
+  const portOption =
+    options.port !== undefined && options.port !== null && options.port !== ""
+      ? Number(options.port)
+      : Number(process.env.PORT || 8787);
+  const port = Number.isFinite(portOption) ? portOption : 8787;
   const host = String(options.host || process.env.HOST || "127.0.0.1");
   const quiet = Boolean(options.quiet);
 
@@ -122,6 +207,8 @@ async function startApp(options = {}) {
     }
   }
 
+  migrateKuaishouCredentials({ config, dataDir, baseDir: BASE_DIR, quiet });
+
   const roomStore = new RoomStore(roomsFile);
   const store = new EventStore(readHistoryLimit());
 
@@ -139,8 +226,26 @@ async function startApp(options = {}) {
     roomStore,
     onEvent: (event) => {
       const stored = store.push(event);
-      if (server) server.broadcast({ type: "event", events: [stored], stats: store.stats() });
+      if (server) {
+        // 本地抓取到的事件同样要带上 onlineUpdates，
+        // 否则看板上的「实时在线人数」只认外部转发来的，永远不更新
+        server.broadcast({
+          type: "event",
+          events: [stored],
+          stats: store.stats(),
+          onlineUpdates: buildOnlineUpdates([stored]),
+        });
+      }
       if (forwarder) forwarder.send(event);
+    },
+    // 房间停止后，把转发队列里该房间已排队的消息丢掉，
+    // 否则「停止监听」之后服务器还会继续收到这个房间的弹幕
+    onRoomStopped: (platform, room) => {
+      if (!forwarder) return;
+      const removed = forwarder.purgeRoom(platform, room);
+      if (removed && !quiet) {
+        console.log(`[init] ${platform}/${room} 已停止，丢弃待转发消息 ${removed} 条`);
+      }
     },
   });
 
@@ -177,4 +282,9 @@ async function startApp(options = {}) {
   return { config, store, monitor, server, address, close, dataDir, configFile, roomsFile };
 }
 
-module.exports = { startApp, DEFAULT_CONFIG, BASE_DIR };
+module.exports = {
+  startApp,
+  DEFAULT_CONFIG,
+  BASE_DIR,
+  migrateKuaishouCredentials,
+};

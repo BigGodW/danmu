@@ -70,6 +70,8 @@ class DouyinFetcher {
 
   /** 构造并派发一条事件。 */
   emit(kind, fields = {}) {
+    // 停止之后不再派发：否则「停止监听」之后还会把尾巴消息转发出去
+    if (this.stopped) return null;
     const event = createEvent(this.platform, this.room, kind, fields);
     try {
       this.onEvent(event);

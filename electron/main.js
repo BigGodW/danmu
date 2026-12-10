@@ -122,6 +122,8 @@ async function bootstrap() {
   const shownPort = runningApp.address && runningApp.address.port ? runningApp.address.port : port;
   console.log(`[app] 服务已启动：http://127.0.0.1:${shownPort}/`);
   console.log(`[app] 数据目录：${dataDir}`);
+  // 明确打印凭据文件位置——排查「exe 版抓不到弹幕」时第一眼就要看到它
+  console.log(`[app] 快手凭据：${runningApp.config.get("kuaishou.creds_file") || "(未配置)"}`);
 
   await createWindow(shownPort);
 }

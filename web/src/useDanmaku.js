@@ -7,7 +7,8 @@ import { PLATFORM_ORDER, platformInfo } from './platforms'
  * - 连接 WebSocket /ws，接收 event / history / cleared 三类消息；
  * - 断线后自动重连（指数退避，上限 10 秒）；
  * - 维护事件列表与各平台计数，供页面渲染；
- * - 在线人数只取后端实时下发的 onlineUpdates，不从历史/统计缓存恢复。
+ * - 在线人数只取后端实时下发的 onlineUpdates（事件广播与历史补发都会带），
+ *   不从统计缓存恢复。
  */
 /** 前端保留上限：数组按倒序存放（最新在前），超出后丢弃最旧的历史。 */
 const MAX_EVENTS = 2000
@@ -141,6 +142,8 @@ export function useDanmaku () {
           ? msg.events.slice().reverse().slice(0, MAX_EVENTS)
           : []
         resetOnlineRooms()
+        // 后端会随历史补发一份当前在线人数，刷新后立刻有数字
+        applyOnlineUpdates(msg.onlineUpdates)
         applyStats(msg.stats)
       } else if (msg.type === 'cleared') {
         events.value = []

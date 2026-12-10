@@ -48,6 +48,8 @@ class HttpForwarder {
     this.sent = 0;
     this.failed = 0;
     this.dropped = 0;
+    /** 因房间被停止而丢弃的条数 */
+    this.purged = 0;
     this.lastError = "";
   }
 
@@ -73,6 +75,9 @@ class HttpForwarder {
   send(event) {
     if (!this.url) return;
     if (FORWARD_EXCLUDED_KINDS.has(event.kind)) return;
+    // 事件自己标记了「不转发」（如点赞总数这类统计播报）：
+    // 本机看板照样能看到，但不往公开看板发，避免刷屏。
+    if (event.extra && event.extra.forward_exclude === true) return;
 
     let payload;
     try {
@@ -89,6 +94,25 @@ class HttpForwarder {
     }
 
     if (this.autoStart && !this.running) this.start();
+  }
+
+  /**
+   * 丢弃某个房间已排队的待发事件。
+   *
+   * 「停止监听」后，队列里压着的该房间消息不应该再发出去——
+   * 否则用户点了停止，服务器还会继续收到这个房间的弹幕。
+   *
+   * @param {string} platform 平台
+   * @param {string} room 房间号
+   * @returns {number} 丢弃条数
+   */
+  purgeRoom(platform, room) {
+    const key = `${platform}|${room}`;
+    const before = this.queue.length;
+    this.queue = this.queue.filter((item) => `${item.platform}|${item.room}` !== key);
+    const removed = before - this.queue.length;
+    if (removed) this.purged += removed;
+    return removed;
   }
 
   /** 队列循环：取出事件并发送，失败只计数不抛出。 */
@@ -149,6 +173,7 @@ class HttpForwarder {
       sent: this.sent,
       failed: this.failed,
       dropped: this.dropped,
+      purged: this.purged,
       queued: this.queue.length,
       url: this.url,
       lastError: this.lastError,

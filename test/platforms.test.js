@@ -15,7 +15,10 @@ const { KuaishouFetcher } = require("../src/platforms/kuaishou");
 const { DouyinFetcher } = require("../src/platforms/douyin");
 const {
   decodeOpenid,
+  decodeSecOpenid,
   decodePayload,
+  userFields,
+  OpenIdCache,
   WechatFetcher,
 } = require("../src/platforms/wechat");
 const {
@@ -364,6 +367,48 @@ test("快手：收到推送帧才认为 websocket 地址正确", () => {
   assert.strictEqual(fetcher._wsGotFeedPush, false);
   fetcher._wsGotFeedPush = true;
   assert.strictEqual(fetcher._wsGotFeedPush, true);
+});
+
+test("快手：凭据只在凭据文件里时也算已登录（打包版的关键路径）", () => {
+  // 回归：打包版的数据目录与源码目录分离，扫码登录后凭据先落在
+  // ks_creds.json，config.json 可能还没同步。只看 config 会误判成
+  // 「未登录」，从而无谓地拉起浏览器——而此时服务端正在风控拒绝会话。
+  const fs2 = require("node:fs");
+  const os = require("node:os");
+  const dir = fs2.mkdtempSync(path.join(os.tmpdir(), "ks-creds-"));
+  const credsFile = path.join(dir, "ks_creds.json");
+  fs2.writeFileSync(
+    credsFile,
+    JSON.stringify({ cookie: "did=web_abc", kww: "KWWSIGNATURE" }),
+    "utf-8",
+  );
+
+  try {
+    const fetcher = new KuaishouFetcher({
+      room: "r",
+      config: { creds_file: credsFile },
+      onEvent: () => {},
+    });
+    assert.strictEqual(
+      fetcher._hasWsCredentials(),
+      true,
+      "凭据文件里的 cookie+kww 应被识别为已登录",
+    );
+    assert.strictEqual(fetcher.wsEnabled, true, "WebSocket 通道应可用");
+  } finally {
+    fs2.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("快手：只有 cookie 没有 kww 时不算已登录", () => {
+  // kww 缺失时服务端会判成异常流量，必须走扫码登录补齐
+  const fetcher = new KuaishouFetcher({
+    room: "r",
+    config: { cookie: "did=web_abc" },
+    onEvent: () => {},
+  });
+  assert.strictEqual(fetcher._hasWsCredentials(), false);
+  assert.strictEqual(fetcher.wsEnabled, false);
 });
 
 test("快手：网络故障只提示重试，不触发重新登录", async () => {
@@ -724,4 +769,491 @@ test("视频号：直播控制台 URL 判定", () => {
   );
   assert.strictEqual(WechatFetcher._isLiveControlUrl("https://channels.weixin.qq.com/platform/login"), false);
   assert.strictEqual(WechatFetcher._isLiveControlUrl("https://example.com/platform/live"), false);
+});
+
+/* ------------------------------------------------------------------ */
+/* 视频号：sec_openid 身份关联（参考 wxlivespy 的 IDCache）            */
+/* ------------------------------------------------------------------ */
+
+/** 上游文档里的评论消息 msgId：末段是跨场次稳定的 openid。 */
+const COMMENT_MSG_ID =
+  "finderlive_usermsg_comment_1F4EF489-B2CE-4B26-9002-3C7421EF8E78_o9hHn5apfwHL-RYrxochETS7NyDM";
+/** 上游文档里的礼物消息 msgId：末段是本场次的 sec_openid。 */
+const GIFT_MSG_ID =
+  "finderlive_appmsg_finderlive_commcommentnotify_d5addee68407c6d78fe2cc115ef3bcbf_2042584726460027863_1698657150_b2afac411cfad2d6f5fe69e1c2ec3901";
+const SEC_OPENID = "b2afac411cfad2d6f5fe69e1c2ec3901";
+const STABLE_OPENID = "Hn5apfwHL-RYrxochETS7NyDM";
+
+test("视频号：从 msgId 末段提取 sec_openid", () => {
+  assert.strictEqual(decodeSecOpenid(GIFT_MSG_ID), SEC_OPENID);
+  // 评论消息的 msgId 末段是稳定 openid，不是 hex，不能当成 sec_openid
+  assert.strictEqual(decodeSecOpenid(COMMENT_MSG_ID), "");
+  // 尾段不是十六进制
+  assert.strictEqual(
+    decodeSecOpenid("finderlive_appmsg_finderlive_commcommentnotify_xxxx_zzzz"),
+    "",
+  );
+  // 十六进制但太短
+  assert.strictEqual(decodeSecOpenid("finderlive_appmsg_deadbeef"), "");
+  assert.strictEqual(decodeSecOpenid(""), "");
+  assert.strictEqual(decodeSecOpenid(null), "");
+});
+
+test("视频号：OpenIdCache 记录、反查与清理", () => {
+  const cache = new OpenIdCache();
+  cache.set(SEC_OPENID, STABLE_OPENID, "张三");
+  assert.strictEqual(cache.get(SEC_OPENID), STABLE_OPENID);
+  assert.strictEqual(cache.getName(SEC_OPENID), "张三");
+  assert.strictEqual(cache.get("不存在的"), "");
+  assert.strictEqual(cache.getName("不存在的"), "");
+  assert.strictEqual(cache.get(""), "");
+
+  // 超过上限时淘汰最早写入的记录
+  for (let i = 0; i < 5; i += 1) cache.set(`key-${i}`, `openid-${i}`, `昵称-${i}`);
+  cache.trim(3);
+  assert.strictEqual(cache.map.size, 3);
+  assert.strictEqual(cache.get("key-0"), "");
+  assert.strictEqual(cache.get("key-4"), "openid-4");
+
+  // 换场次后旧数据不再有效（sec_openid 每场都会变）
+  cache.setSession("live-1");
+  cache.set("k1", "o1", "n1");
+  assert.strictEqual(cache.get("k1"), "o1");
+  cache.setSession("live-2");
+  assert.strictEqual(cache.get("k1"), "");
+});
+
+test("视频号：userFields 记录并反查 sec_openid 对应关系", () => {
+  const cache = new OpenIdCache();
+
+  // 评论消息：稳定 ID 在 msgId 里，sec_openid 在 username 字段
+  const comment = userFields(
+    {
+      msgId: COMMENT_MSG_ID,
+      username: SEC_OPENID,
+      finderLiveContact: { contact: { nickname: "张三", username: SEC_OPENID } },
+    },
+    cache,
+  );
+  assert.strictEqual(comment.openid, STABLE_OPENID);
+  assert.strictEqual(comment.nickname, "张三");
+  assert.strictEqual(cache.get(SEC_OPENID), STABLE_OPENID);
+
+  // 礼物消息：只有 sec_openid，靠缓存补出稳定 ID 与昵称
+  const gift = userFields(
+    {
+      msgId: GIFT_MSG_ID,
+      fromUserContact: { contact: { nickname: "张三", username: SEC_OPENID } },
+    },
+    cache,
+  );
+  assert.strictEqual(gift.openid, STABLE_OPENID);
+  assert.strictEqual(gift.secOpenid, SEC_OPENID);
+});
+
+test("视频号：礼物消息经缓存关联到评论用户", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  const giftPayload = Buffer.from(
+    JSON.stringify({
+      reward_product_id: "gift-1",
+      reward_product_count: 1,
+      reward_amount_in_wecoin: 5,
+      content: "小心心",
+    }),
+    "utf-8",
+  ).toString("base64");
+
+  fetcher.handleLiveData({
+    data: {
+      msgList: [
+        {
+          type: 1,
+          content: "送个小心心",
+          seq: 11,
+          msgId: COMMENT_MSG_ID,
+          username: SEC_OPENID,
+          finderLiveContact: { contact: { nickname: "张三", username: SEC_OPENID } },
+        },
+      ],
+      appMsgList: [
+        {
+          msgType: 20009,
+          seq: 12,
+          payload: giftPayload,
+          msgId: GIFT_MSG_ID,
+          fromUserContact: { contact: { nickname: "张三", username: SEC_OPENID } },
+        },
+      ],
+    },
+  });
+
+  assert.strictEqual(events.length, 2);
+  const chat = events.find((e) => e.kind === "chat");
+  const gift = events.find((e) => e.kind === "gift");
+  assert.ok(chat && gift);
+  // 两条消息指向同一个用户
+  assert.strictEqual(chat.user_id, STABLE_OPENID);
+  assert.strictEqual(gift.user_id, STABLE_OPENID);
+  assert.strictEqual(gift.extra.openid, STABLE_OPENID);
+  assert.strictEqual(gift.nickname, "张三");
+  // 礼物名走 wxlivespy 的 payload.content 兜底
+  assert.strictEqual(gift.gift_name, "小心心");
+});
+
+test("视频号：礼物消息在评论之前到达时也能靠 msgId 末段关联", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  const giftPayload = Buffer.from(
+    JSON.stringify({ reward_product_id: "gift-2", reward_product_count: 1 }),
+    "utf-8",
+  ).toString("base64");
+
+  // 先收到评论，建立 sec_openid -> 稳定 ID 的映射
+  fetcher.handleLiveData({
+    data: {
+      msgList: [
+        {
+          type: 1,
+          content: "来了",
+          seq: 21,
+          msgId: COMMENT_MSG_ID,
+          username: SEC_OPENID,
+          finderLiveContact: { contact: { nickname: "张三", username: SEC_OPENID } },
+        },
+      ],
+    },
+  });
+
+  // 礼物消息没有 username 字段，只有 msgId 末段的 sec_openid
+  fetcher.handleLiveData({
+    data: {
+      appMsgList: [
+        {
+          msgType: 20009,
+          seq: 22,
+          payload: giftPayload,
+          msgId: GIFT_MSG_ID,
+        },
+      ],
+    },
+  });
+
+  const gift = events.find((e) => e.kind === "gift");
+  assert.ok(gift);
+  assert.strictEqual(gift.user_id, STABLE_OPENID);
+  assert.strictEqual(gift.nickname, "张三");
+});
+
+test("视频号：开播状态只在变化时上报", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  const liveInfo = {
+    liveStatus: 1,
+    liveId: "live-1",
+    nickname: "主播",
+    headUrl: "https://example.com/head.png",
+    startTime: 1700000000,
+  };
+  fetcher.handleLiveData({ data: { liveInfo } });
+  fetcher.handleLiveData({ data: { liveInfo } });
+
+  const statusEvents = events.filter((e) => e.kind === "status");
+  assert.strictEqual(statusEvents.length, 1);
+  assert.strictEqual(statusEvents[0].extra.live_id, "live-1");
+  assert.strictEqual(statusEvents[0].extra.nickname, "主播");
+  assert.strictEqual(statusEvents[0].extra.head_url, "https://example.com/head.png");
+  assert.strictEqual(statusEvents[0].extra.start_time, 1700000000);
+
+  // 关播
+  fetcher.handleLiveData({ data: { liveInfo: { ...liveInfo, liveStatus: 2 } } });
+  const after = events.filter((e) => e.kind === "status");
+  assert.strictEqual(after.length, 2);
+  assert.strictEqual(after[1].content, "直播已结束");
+});
+
+test("视频号：累计打赏金额只在变化时上报", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  fetcher.handleLiveData({ data: { liveInfo: { rewardTotalAmountInWecoin: 100 } } });
+  fetcher.handleLiveData({ data: { liveInfo: { rewardTotalAmountInWecoin: 100 } } });
+  fetcher.handleLiveData({ data: { liveInfo: { rewardTotalAmountInWecoin: 250 } } });
+
+  const rewardEvents = events.filter((e) => e.kind === "stats" && e.extra.reward_total);
+  assert.strictEqual(rewardEvents.length, 2);
+  assert.strictEqual(rewardEvents[0].total, 100);
+  assert.strictEqual(rewardEvents[1].total, 250);
+  assert.strictEqual(rewardEvents[1].count, 150);
+});
+
+/* ------------------------------------------------------------------ */
+/* 停止监听：停止后不再派发（否则尾巴消息还会被转发出去）              */
+/* ------------------------------------------------------------------ */
+
+test("视频号：在线人数未变化时按周期重发", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  fetcher.handleLiveData({ data: { curOnlineCount: 6, liveInfo: { onlineCnt: 6 } } });
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].online, 6);
+  assert.strictEqual(events[0].extra.viewer_notice, true);
+
+  // 人数没变：默认 30 秒内不重复上报
+  fetcher.handleLiveData({ data: { curOnlineCount: 6, liveInfo: { onlineCnt: 6 } } });
+  assert.strictEqual(events.length, 1);
+
+  // 人数变了：立即上报
+  fetcher.handleLiveData({ data: { curOnlineCount: 7, liveInfo: { onlineCnt: 7 } } });
+  assert.strictEqual(events.length, 2);
+  assert.strictEqual(events[1].online, 7);
+});
+
+test("视频号：在线人数按周期重发（间隔配 0 时每次都发）", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: { online_report_interval: 0 },
+    onEvent: (e) => events.push(e),
+  });
+
+  fetcher.handleLiveData({ data: { curOnlineCount: 6 } });
+  fetcher.handleLiveData({ data: { curOnlineCount: 6 } });
+  fetcher.handleLiveData({ data: { curOnlineCount: 6 } });
+  assert.strictEqual(events.length, 3);
+  assert.strictEqual(events[2].online, 6);
+});
+
+test("视频号：在线人数取所有候选取最大值", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  // curOnlineCount 为 0、liveInfo.onlineCnt 有值时，不能把人数吞掉
+  fetcher.handleLiveData({ data: { curOnlineCount: 0, liveInfo: { onlineCnt: 12 } } });
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].online, 12);
+});
+
+test("视频号：点赞总数统计标记为不转发", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  fetcher.handleLiveData({ data: { curLikeCnt: 120 } });
+  const likeTotal = events.find((e) => e.extra && e.extra.like_total);
+  assert.ok(likeTotal);
+  assert.strictEqual(likeTotal.extra.forward_exclude, true);
+  // 在线人数不标记不转发——看板要靠它显示实时在线人数
+  fetcher.handleLiveData({ data: { curOnlineCount: 5 } });
+  const notice = events.find((e) => e.extra && e.extra.viewer_notice);
+  assert.ok(notice);
+  assert.notStrictEqual(notice.extra.forward_exclude, true);
+});
+
+test("视频号：点赞播报（20122）转成点赞事件", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  const payload = Buffer.from(
+    JSON.stringify({ type: 2, wording: "赞了直播100次", show_area: 1, priority: 1 }),
+    "utf-8",
+  ).toString("base64");
+
+  fetcher.handleLiveData({
+    data: {
+      appMsgList: [
+        {
+          msgType: 20122,
+          payload,
+          clientMsgId: "finderlive_appmsg_abc_0e67f40ce2530adb01df9a37f608ed77",
+          fromUserContact: { contact: { nickname: "可爱多", username: "v8_0600abc" } },
+        },
+      ],
+    },
+  });
+
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].kind, "like");
+  assert.strictEqual(events[0].nickname, "可爱多");
+  assert.strictEqual(events[0].count, 100);
+  assert.strictEqual(events[0].extra.like_wording, "赞了直播100次");
+});
+
+test("视频号：位置分享（20035）与分享好友（20123）转成聊天消息", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  const location = Buffer.from(
+    JSON.stringify({
+      location: { city: "成都市", poiName: "蜀都国兰", poiAddress: "四川省成都市郫都区" },
+      content: "",
+    }),
+    "utf-8",
+  ).toString("base64");
+  const share = Buffer.from(
+    JSON.stringify({ friend_username: "wxid_rfw3cmj22cq222", friend_uin_list: [] }),
+    "utf-8",
+  ).toString("base64");
+
+  fetcher.handleLiveData({
+    data: {
+      appMsgList: [
+        {
+          msgType: 20035,
+          payload: location,
+          clientMsgId: "finderlive_appmsg_a_0e67f40ce2530adb01df9a37f608ed77_o9hHn5bHxlryHWYFSeowCfljdruQ",
+          fromUserContact: { contact: { nickname: "一路顺风", username: "v8_0600def" } },
+        },
+        {
+          msgType: 20123,
+          payload: share,
+          clientMsgId: "finderlive_appmsg_b_0e67f40ce2530adb01df9a37f608ed77",
+          fromUserContact: { contact: { nickname: "可爱多", username: "v8_0600abc" } },
+        },
+      ],
+    },
+  });
+
+  assert.strictEqual(events.length, 2);
+  assert.strictEqual(events[0].kind, "chat");
+  assert.ok(events[0].content.includes("蜀都国兰"));
+  assert.strictEqual(events[0].extra.place, "蜀都国兰");
+  assert.strictEqual(events[1].kind, "chat");
+  assert.ok(events[1].content.includes("分享"));
+  assert.strictEqual(events[1].extra.friend_username, "wxid_rfw3cmj22cq222");
+});
+
+test("视频号：动画通知（20147）不产生事件", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  fetcher.handleLiveData({
+    data: {
+      appMsgList: [
+        {
+          msgType: 20147,
+          payload: "CAE=",
+          clientMsgId: "finderlive_commanimationnotify_ce4b1fe8f3518701787cb612cc6df5a2",
+          fromUserContact: { contact: { nickname: "", username: "" } },
+        },
+      ],
+    },
+  });
+
+  assert.strictEqual(events.length, 0);
+});
+
+test("视频号：未知类型上报一条 system 事件（只报一次）", () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  const item = { msgType: 20999, clientMsgId: "finderlive_appmsg_x", seq: "9" };
+  fetcher._handleAppMsg(item);
+  fetcher._handleAppMsg(item);
+  fetcher._handleMsg({ type: 10012, seq: "10", clientMsgId: "m1" });
+  fetcher._handleMsg({ type: 10012, seq: "10", clientMsgId: "m1" });
+
+  const systemEvents = events.filter((e) => e.kind === "system");
+  assert.strictEqual(systemEvents.length, 2);
+  assert.ok(systemEvents[0].content.includes("20999"));
+  assert.ok(systemEvents[1].content.includes("10012"));
+});
+test("视频号：停止后不再派发事件", async () => {
+  const events = [];
+  const fetcher = new WechatFetcher({
+    room: "wechat-live",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  fetcher._handleMsg({ type: 1, content: "你好", msgId: "m1" });
+  assert.strictEqual(events.length, 1);
+
+  await fetcher.stop();
+  // 停止后到达的消息（WebSocket 缓冲帧、最后一次 drain）一律丢弃
+  fetcher._handleMsg({ type: 1, content: "不该出现", msgId: "m2" });
+  fetcher._handleAppMsg({ msgType: 20009, msgId: "m3", payload: "" });
+  fetcher.handleLiveData({ data: { curOnlineCount: 10 } });
+  assert.strictEqual(events.length, 1);
+});
+
+test("抖音：停止后不再派发事件", async () => {
+  const events = [];
+  const fetcher = new DouyinFetcher({
+    room: "123",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  fetcher.emit("chat", { content: "你好" });
+  assert.strictEqual(events.length, 1);
+
+  await fetcher.stop();
+  fetcher.emit("chat", { content: "不该出现" });
+  fetcher.emitError("也不该出现");
+  assert.strictEqual(events.length, 1);
+});
+
+test("快手：停止后不再派发事件", async () => {
+  const events = [];
+  const fetcher = new KuaishouFetcher({
+    room: "abc",
+    config: {},
+    onEvent: (e) => events.push(e),
+  });
+
+  fetcher.emit("chat", { content: "你好" });
+  assert.strictEqual(events.length, 1);
+
+  await fetcher.stop();
+  fetcher.emit("chat", { content: "不该出现" });
+  fetcher.emitError("也不该出现");
+  assert.strictEqual(events.length, 1);
 });

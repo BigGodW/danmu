@@ -42,6 +42,23 @@ const APP_MSG_TYPE_GIFT = 20009;
 const APP_MSG_TYPE_COMBO_GIFT = 20013;
 const APP_MSG_TYPE_LIKE = 20006;
 const APP_MSG_TYPE_LEVEL_UP = 20031;
+/** 点赞播报：payload 为 ``{type, wording:"赞了直播100次"}``。 */
+const APP_MSG_TYPE_LIKE_MILESTONE = 20122;
+/** 位置分享：payload 为 ``{location:{city, poiName, poiAddress}}``。 */
+const APP_MSG_TYPE_LOCATION = 20035;
+/** 分享给微信好友：payload 为 ``{friend_username, friend_uin_list}``。 */
+const APP_MSG_TYPE_SHARE_FRIEND = 20123;
+/** 动画通知（礼物特效等），没有用户信息，属于系统消息，直接忽略。 */
+const APP_MSG_TYPE_ANIMATION = 20147;
+
+/**
+ * 在线人数的最小上报间隔（毫秒）。
+ *
+ * 在线人数**只在变化时**上报是不够的：人数长时间不变时，
+ * 后台看板新打开就拿不到当前人数（看板的人数是实时推送的，
+ * 没有历史兜底）。所以这里做「变化立即上报 + 未变化也按周期重发」。
+ */
+const ONLINE_REPORT_INTERVAL = 30000;
 
 /** 稳定用户标识在 msgId 中的固定前缀。 */
 const OPENID_MARKER = "_o9h";
@@ -164,6 +181,31 @@ function decodeOpenid(msgId) {
 }
 
 /**
+ * 从 ``msgId`` 中提取「本场次内」的加密用户标识（``sec_openid``）。
+ *
+ * 礼物 / 点赞这类 ``appMsgList`` 消息常常**不带** ``username`` 字段，
+ * 只有 ``msgId`` 里藏着身份信息。``msgId`` 形如
+ * ``finderlive_appmsg_finderlive_commcommentnotify_<hash>_<uid>_<ts>_<sec_openid>``，
+ * **最后一段就是 sec_openid**。
+ *
+ * 有了它就能把礼物消息和评论消息关联到同一个用户——参考
+ * https://github.com/fire4nt/wxlivespy 的 ``getSecOpenIDFromMsgId``。
+ *
+ * @param {string} msgId 消息 ID
+ * @returns {string} sec_openid，取不到返回空串
+ */
+function decodeSecOpenid(msgId) {
+  if (!msgId) return "";
+  const parts = String(msgId).split("_");
+  if (parts.length < 2) return "";
+  const last = parts[parts.length - 1].trim();
+  // sec_openid 是一段较长的十六进制串；过滤掉明显不是它的尾段
+  if (!last || last.length < 16) return "";
+  if (!/^[0-9a-f]{16,}$/i.test(last)) return "";
+  return last;
+}
+
+/**
  * 解码 ``appMsgList`` 条目里的 base64 JSON 载荷。
  *
  * 解不出来时返回空对象——调用方应保留原始数据以便适配协议变更。
@@ -184,6 +226,29 @@ function decodePayload(payload) {
     console.debug(`[wechat] payload JSON 解析失败: ${err.message}`);
     return {};
   }
+}
+
+/**
+ * 给未知消息条目生成一句摘要，方便在管理页里认出这是什么类型。
+ *
+ * 只取少量关键字段，避免把整条原始数据塞进事件里。
+ *
+ * @param {object} item 消息条目
+ * @returns {string} 摘要文本
+ */
+function summarizeItem(item) {
+  if (!item || typeof item !== "object") return "";
+  const parts = [];
+  const payload = decodePayload(String(item.payload || ""));
+  if (payload && Object.keys(payload).length) {
+    const keys = Object.keys(payload).slice(0, 6);
+    parts.push(`payload{${keys.join(",")}}`);
+  }
+  const nickname = String(item.nickname || "").trim();
+  if (nickname) parts.push(`昵称=${nickname}`);
+  const seq = item.seq === undefined || item.seq === null ? "" : String(item.seq);
+  if (seq) parts.push(`seq=${seq}`);
+  return parts.join(" ");
 }
 
 /**
@@ -214,8 +279,51 @@ function contact(item) {
   return item;
 }
 
-/** 取 ``(昵称, 用户名, 稳定标识)``。 */
-function userFields(item) {
+/**
+ * 收集条目里所有可能是「本场次加密 ID（``sec_openid``）」的值。
+ *
+ * 视频号的不同消息通道把 ``sec_openid`` 放在不同字段（参考
+ * https://github.com/fire4nt/wxlivespy 的 ``WXDataDecoder``）：
+ *
+ * - 评论 / 进场消息（``msgList``）：顶层 ``username`` 字段；
+ * - 礼物 / 点赞消息（``appMsgList``）：``fromUserContact.contact.username``；
+ * - 另外 ``msgId`` 末段也是同一个值（``getSecOpenIDFromMsgId``）。
+ *
+ * 协议版本之间会把这些字段挪来挪去，所以全部收集成候选：
+ * 写缓存时每个候选都存一份，查缓存时逐个试，命中即可关联到同一个用户。
+ *
+ * @param {object} item 消息条目
+ * @param {object} contactInfo 联系人对象（见 {@link contact}）
+ * @param {string} msgId 消息 ID
+ * @returns {string[]} 候选 ``sec_openid``
+ */
+function secOpenidCandidates(item, contactInfo, msgId) {
+  const candidates = [];
+  const push = (value) => {
+    const text = String(value || "").trim();
+    if (text && !candidates.includes(text)) candidates.push(text);
+  };
+  push(item.username);
+  push(contactInfo.username);
+  push(contactInfo.userName);
+  push(decodeSecOpenid(msgId));
+  return candidates;
+}
+
+/**
+ * 取 ``(昵称, 用户名, 稳定标识)``。
+ *
+ * 两条消息通道的用户字段路径不同：``msgList`` 用
+ * ``finderLiveContact.contact``，``appMsgList`` 用 ``fromUserContact.contact``。
+ *
+ * 另外 ``appMsgList``（礼物 / 点赞）常常**没有**稳定 ID，
+ * 只有本场次的加密 ID（``sec_openid``），这时用缓存反查
+ * 跨场次稳定的 ID 与昵称（见 {@link OpenIdCache}）。
+ *
+ * @param {object} item 消息条目
+ * @param {OpenIdCache} [cache] 用户身份缓存
+ */
+function userFields(item, cache) {
   const c = contact(item);
   const nickname = String(
     c.nickname || c.nickName || item.nickname || "",
@@ -230,8 +338,39 @@ function userFields(item) {
       "",
   ).trim();
   const msgId = String(item.msgId || item.msg_id || item.clientMsgId || "");
-  const openid = decodeOpenid(msgId) || username;
-  return { nickname, username, openid };
+
+  // 稳定 ID：评论 / 进场消息的 msgId 里直接有
+  const openid = decodeOpenid(msgId);
+
+  // 本场次的加密 ID：候选集合（字段位置随协议版本变化）
+  const candidates = secOpenidCandidates(item, c, msgId);
+
+  if (cache) {
+    if (openid) {
+      // 评论消息：记住这层对应关系，之后礼物消息就能反查到同一个用户
+      for (const key of candidates) cache.set(key, openid, nickname);
+    } else {
+      // 礼物消息：只有 sec_openid，用缓存补出稳定 ID 与昵称
+      for (const key of candidates) {
+        const cachedOpenid = cache.get(key);
+        if (!cachedOpenid) continue;
+        return {
+          nickname: nickname || cache.getName(key),
+          username: username || cachedOpenid,
+          openid: cachedOpenid,
+          secOpenid: key,
+        };
+      }
+    }
+  }
+
+  const secOpenid = candidates[0] || "";
+  return {
+    nickname,
+    username: username || secOpenid,
+    openid: openid || secOpenid,
+    secOpenid,
+  };
 }
 
 /** 返回第一个不是 null / undefined 的值。 */
@@ -240,6 +379,101 @@ function firstNotNone(...values) {
     if (value !== null && value !== undefined) return value;
   }
   return null;
+}
+
+/**
+ * 用户身份缓存：把「本场次的加密 ID」映射到「跨场次稳定的 ID」。
+ *
+ * 参考 https://github.com/fire4nt/wxlivespy 的 ``IDCache``。
+ *
+ * 视频号的用户有两个标识：
+ *
+ * - ``decoded_openid``（评论 / 进场消息的 ``msgId`` 里有）——跨场次不变；
+ * - ``sec_openid``（``msgId`` 末段）——每场直播都会变。
+ *
+ * 礼物 / 点赞这类 ``appMsgList`` 消息**只有** ``sec_openid``，没有稳定 ID。
+ * 所以要把评论消息里出现的 ``(sec_openid → decoded_openid)`` 记下来，
+ * 之后收到礼物消息时反查，用户身份就能对上。
+ */
+class OpenIdCache {
+  constructor() {
+    /** @type {Map<string, string>} sec_openid -> decoded_openid */
+    this.map = new Map();
+    /** @type {Map<string, string>} sec_openid -> 昵称 */
+    this.names = new Map();
+    /** 当前直播场次（liveId）；sec_openid 每场都会变 */
+    this.session = "";
+  }
+
+  /**
+   * 切换直播场次。
+   *
+   * ``sec_openid`` 每场直播都会变，跨场次的缓存没有意义，
+   * 所以场次一变就整体清空（对应上游 ``IDCache`` 的 ``liveId`` 键前缀）。
+   *
+   * @param {string} session 直播场次 ID
+   */
+  setSession(session) {
+    const key = String(session || "").trim();
+    if (!key || key === this.session) return;
+    this.session = key;
+    this.clear();
+  }
+
+  /** 清空缓存。 */
+  clear() {
+    this.map.clear();
+    this.names.clear();
+  }
+
+  /**
+   * 记录一次「加密 ID → 稳定 ID / 昵称」的对应关系。
+   *
+   * @param {string} secOpenid 本场次加密 ID
+   * @param {string} openid 跨场次稳定 ID
+   * @param {string} [nickname] 昵称
+   */
+  set(secOpenid, openid, nickname) {
+    if (!secOpenid) return;
+    if (openid) this.map.set(secOpenid, openid);
+    if (nickname) this.names.set(secOpenid, nickname);
+  }
+
+  /**
+   * 反查稳定 ID。
+   *
+   * @param {string} secOpenid 本场次加密 ID
+   * @returns {string} 稳定 ID，取不到返回空串
+   */
+  get(secOpenid) {
+    if (!secOpenid) return "";
+    return this.map.get(secOpenid) || "";
+  }
+
+  /**
+   * 反查昵称。
+   *
+   * @param {string} secOpenid 本场次加密 ID
+   * @returns {string} 昵称，取不到返回空串
+   */
+  getName(secOpenid) {
+    if (!secOpenid) return "";
+    return this.names.get(secOpenid) || "";
+  }
+
+  /** 限制缓存规模，避免长时间挂机无限增长。 */
+  trim(max = 5000) {
+    if (this.map.size <= max) return;
+    // Map 保持插入顺序，删掉最老的一批
+    const drop = this.map.size - max;
+    let count = 0;
+    for (const key of this.map.keys()) {
+      if (count >= drop) break;
+      this.map.delete(key);
+      this.names.delete(key);
+      count += 1;
+    }
+  }
 }
 
 /** 宽松地把各种类型转成整数。 */
@@ -269,12 +503,34 @@ class WechatFetcher {
     /** 已处理过的事件标识（区分消息通道，避免 seq=0 的点赞互相吞掉）。 */
     this.seenKeys = new Set();
     this.seenOrder = [];
+    /**
+     * 用户身份缓存：sec_openid -> 跨场次稳定的 openid。
+     *
+     * 礼物 / 点赞消息不带稳定 ID，靠这里与评论消息关联到同一用户。
+     */
+    this.openIdCache = new OpenIdCache();
     this.lastWatching = -1;
+    /** 上次上报在线人数的时刻（毫秒），用于按周期重发。 */
+    this.lastWatchingAt = 0;
+    /** 在线人数的最小上报间隔（毫秒），可在配置里覆盖。 */
+    this.onlineReportInterval = Number.isFinite(Number(this.config.online_report_interval))
+      ? Number(this.config.online_report_interval)
+      : ONLINE_REPORT_INTERVAL;
+    /** 已上报过的未知消息类型，避免同一种类型反复刷屏。 */
+    this.reportedUnknownTypes = new Set();
     /** 上次上报过的点赞总数，用于去重（长轮询每次响应都带着点赞数）。 */
     this.lastLike = -1;
+    /** 上次上报过的累计打赏金额（微信币）。 */
+    this.lastReward = -1;
+    /** 上次看到的直播状态（1 直播中 / 2 已结束）。 */
+    this.lastLiveStatus = 0;
 
     /** 待解析的弹幕接口响应（由 Playwright 回调入队，主循环消费）。 */
     this.responseQueue = [];
+    /** 正在读取 body 的响应数——用于判断是否还有数据在路上。 */
+    this._pendingReads = 0;
+    /** 主循环的唤醒器（有新数据时立即唤醒，省掉固定轮询的等待）。 */
+    this._wakeResolver = null;
     this.context = null;
     this.page = null;
     this.stopped = false;
@@ -286,6 +542,8 @@ class WechatFetcher {
     this.urlStableCount = 0;
     /** 是否已收到直播间的真实数据（登录态有效的最可靠标志）。 */
     this.gotLiveData = false;
+    /** 是否已收到过弹幕接口的成功响应（与解析流程解耦的登录判据）。 */
+    this.gotLiveResponse = false;
   }
 
   /* ------------------------------------------------------------------ */
@@ -294,6 +552,8 @@ class WechatFetcher {
 
   /** 构造并派发一条事件。 */
   emit(kind, fields = {}) {
+    // 停止之后不再派发：否则「停止监听」之后还会把尾巴消息转发出去
+    if (this.stopped) return null;
     const event = createEvent(this.platform, this.room, kind, fields);
     try {
       this.onEvent(event);
@@ -350,10 +610,15 @@ class WechatFetcher {
 
       // 保持浏览器存活，直到被停止。
       // 这里必须让 Playwright 的事件循环继续推进，否则 response 回调不触发。
+      //
+      // **事件驱动而非固定轮询**：有响应就立刻消费，没有才等一小会儿。
+      // 固定 300ms 轮询会让每条弹幕平白多等最多 300ms（实测队列等待
+      // 中位 144ms、p90 2288ms）。改成被唤醒后立即 drain。
       while (!this.stopped) {
         await this._drainResponseQueue();
+        if (this.stopped) break;
         try {
-          await this.page.waitForTimeout(300);
+          await this._waitForData(1000);
         } catch {
           // 页面可能已被关闭
           break;
@@ -436,26 +701,59 @@ class WechatFetcher {
    *
    * 打开 ``/platform/live/liveBuild`` 后，未登录会被**异步**重定向到
    * ``login.html``，随后微信又会跳回目标地址（重定向循环）。
+   *
+   * **不用固定等待**：监听 ``framenavigated``，URL 一旦稳定就立刻返回。
+   * 原来的实现无论如何都要等满 10 秒（只有撞见 login 页才提前返回），
+   * 白白拖慢启动；而已登录的正常路径恰恰不会经过 login 页。
    */
   async _settlePage(timeoutMs = 10000) {
     if (!this.page) return;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !this.stopped) {
-      try {
-        await this.page.waitForTimeout(500);
-      } catch {
-        return;
-      }
+
+    // URL 稳定判定：连续两次采样相同即认为落定
+    let lastUrl = "";
+    let stable = 0;
+    let settled = false;
+
+    const onNavigated = () => {
       let url = "";
       try {
         url = this.page.url() || "";
       } catch {
         return;
       }
-      // 观察到登录页：说明确实发生过重定向
-      if (url.toLowerCase().includes("login")) {
-        this.sawLoginPage = true;
+      if (url !== lastUrl) {
+        lastUrl = url;
+        stable = 0;
+        // 观察到登录页：说明确实发生过重定向，不用再等
+        if (url.toLowerCase().includes("login")) {
+          this.sawLoginPage = true;
+          settled = true;
+        }
         return;
+      }
+      stable += 1;
+      if (stable >= 2) settled = true;
+    };
+
+    try {
+      this.page.on("framenavigated", onNavigated);
+    } catch {
+      /* 忽略 */
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    try {
+      while (Date.now() < deadline && !this.stopped && !settled) {
+        // 检查当前 URL（可能在我们挂监听之前就已经稳定了）
+        onNavigated();
+        if (settled) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    } finally {
+      try {
+        this.page.off("framenavigated", onNavigated);
+      } catch {
+        /* 忽略 */
       }
     }
   }
@@ -495,13 +793,19 @@ class WechatFetcher {
 
     while (!this.stopped) {
       try {
-        await this.page.waitForTimeout(500);
+        await this._waitForData(500);
       } catch {
         return false;
       }
 
-      // 已收到直播间数据：登录态有效
-      if (this.gotLiveData) {
+      // 登录等待期间响应已经在入队了，先消费掉，
+      // 免得登录成功后一次性爆发一堆旧数据
+      await this._drainResponseQueue();
+
+      // 已收到直播间的成功响应：登录态有效
+      // 用 ``gotLiveResponse`` 而非 ``gotLiveData``——后者要等解析流程跑起来
+      // 才置位，而解析流程又要等登录成功才启动，会互相等待
+      if (this.gotLiveResponse) {
         this.emit(EventKind.STATUS, { content: "登录成功，正在收起浏览器窗口" });
         await this._collapseWindow();
         return true;
@@ -611,9 +915,13 @@ class WechatFetcher {
   /**
    * Playwright 响应回调：只认弹幕接口，把响应丢进队列。
    *
-   * 这里**不**直接解析响应体——真正的读取与解析放在主循环里做
-   * （见 {@link WechatFetcher#_drainResponseQueue}），避免在回调里
-   * 与页面生命周期竞争。
+   * **body 要在这里就读**，不能等到主循环来 drain 时才读。原因：
+   * ``response`` 事件在**响应头**到达时触发，此时 body 还在传输。
+   * 如果等到 drain 才 ``await response.json()``，多个响应就得串行等待各自的
+   * body，一个慢的就把后面的全堵住——实测最坏能堆到 8.7 秒。
+   *
+   * 这里改成：回调里立刻发起 body 读取（不 await，避免阻塞事件循环），
+   * 解析好的 Promise 连同入队时刻一起入队，主循环取出来时几乎立即可用。
    */
   _onResponse(response) {
     let url = "";
@@ -623,23 +931,85 @@ class WechatFetcher {
       return;
     }
     if (!url.includes(LIVE_MSG_PATH)) return;
-    this.responseQueue.push(response);
+
+    // 非 200 的响应直接丢，不必读 body
+    let status = 0;
+    try {
+      status = response.status();
+    } catch {
+      return;
+    }
+    if (status !== 200) {
+      this._pendingReads++;
+      return;
+    }
+
+    // **收到过成功响应 = 登录态有效**。
+    //
+    // 这里必须独立于解析流程：早先把登录判据挂在 ``gotLiveData`` 上，
+    // 而它只在 ``handleLiveData`` 里置位，后者又只在 drain 里被调用，
+    // 而 drain 要等登录成功后才启动——于是登录判据永远等不到自己，
+    // 形成循环依赖。此处直接置位，打破这个环。
+    this.gotLiveResponse = true;
+
+    const enqueuedAt = Date.now();
+    this._pendingReads += 1;
+    const reading = response
+      .json()
+      .then((payload) => {
+        this.responseQueue.push({ payload, enqueuedAt });
+        // 有新数据可消费，立刻唤醒主循环
+        this._wake();
+      })
+      .catch((err) => {
+        console.debug(`[wechat] 弹幕响应读取失败: ${err.message}`);
+      })
+      .finally(() => {
+        this._pendingReads -= 1;
+        this._wake();
+      });
+    void reading;
+  }
+
+  /**
+   * 唤醒主循环。
+   *
+   * 主循环原本靠固定 300ms 轮询，等一次要平白多出最多 300ms 延迟
+   * （实测队列等待中位 144ms、p90 2288ms）。改成事件驱动：
+   * 有新数据就立刻唤醒，没数据才继续等。
+   */
+  _wake() {
+    if (!this._wakeResolver) return;
+    const resolve = this._wakeResolver;
+    this._wakeResolver = null;
+    resolve();
+  }
+
+  /** 等待新数据或超时。 */
+  _waitForData(timeoutMs) {
+    if (this.responseQueue.length) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this._wakeResolver = null;
+        resolve();
+      };
+      this._wakeResolver = finish;
+      const timer = setTimeout(finish, timeoutMs);
+      if (timer.unref) timer.unref();
+    });
   }
 
   /** 取出排队的响应并解析。 */
   async _drainResponseQueue() {
     while (this.responseQueue.length) {
-      const response = this.responseQueue.shift();
-      let payload = null;
-      try {
-        if (response.status() !== 200) continue;
-        payload = await response.json();
-      } catch (err) {
-        console.debug(`[wechat] 弹幕响应读取失败: ${err.message}`);
-        continue;
-      }
-
+      const item = this.responseQueue.shift();
+      const payload = item && item.payload;
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) continue;
+
       if (payload.errCode !== 0 && payload.errCode !== null && payload.errCode !== undefined) {
         console.debug(`[wechat] 弹幕接口返回错误: ${payload.errMsg}`);
         continue;
@@ -665,6 +1035,15 @@ class WechatFetcher {
     // 收到直播间的真实数据 = 登录态有效（最可靠的登录判据）
     this.gotLiveData = true;
 
+    // 场次变了就清掉身份缓存：sec_openid 每场都会变
+    const liveInfo =
+      data.liveInfo && typeof data.liveInfo === "object" && !Array.isArray(data.liveInfo)
+        ? data.liveInfo
+        : data.live_info && typeof data.live_info === "object" && !Array.isArray(data.live_info)
+          ? data.live_info
+          : {};
+    this.openIdCache.setSession(liveInfo.liveId || liveInfo.live_id || "");
+
     for (const item of data.msgList || []) {
       if (item && typeof item === "object") this._handleMsg(item);
     }
@@ -674,6 +1053,8 @@ class WechatFetcher {
     }
 
     this._handleLiveInfo(data);
+    // 限制身份缓存规模，避免长时间挂机无限增长
+    this.openIdCache.trim();
   }
 
   /** 处理 ``msgList`` 条目：评论 / 用户进入。 */
@@ -683,26 +1064,27 @@ class WechatFetcher {
 
     if (this._isDuplicate(item, `msg:${msgType}`)) return;
 
-    const { nickname, username, openid } = userFields(item);
+    const { nickname, username, openid } = userFields(item, this.openIdCache);
     const content = String(item.content || "").trim();
     const extra = openid ? { openid } : {};
 
     if (msgType === MSG_TYPE_COMMENT) {
       if (!content) return;
       this.emit(EventKind.CHAT, {
-        user_id: username || openid,
+        user_id: openid || username,
         nickname,
         content,
         extra,
       });
     } else if (msgType === MSG_TYPE_ENTER) {
       this.emit(EventKind.MEMBER, {
-        user_id: username || openid,
+        user_id: openid || username,
         nickname,
         extra,
       });
     } else {
-      console.debug(`[wechat] 未处理的 msgList 类型: ${msgType}`);
+      // 未知类型：本机上报一条 system 事件便于识别（system 不参与转发）
+      this._reportUnknownType(`msg:${msgType}`, `视频号未处理的 msgList 类型 ${msgType}`, item);
     }
   }
 
@@ -713,7 +1095,7 @@ class WechatFetcher {
 
     if (this._isDuplicate(item, `app:${msgType}`)) return;
 
-    const { nickname, username, openid } = userFields(item);
+    const { nickname, username, openid } = userFields(item, this.openIdCache);
     const payload = decodePayload(String(item.payload || ""));
     const extra = openid ? { openid } : {};
 
@@ -725,14 +1107,23 @@ class WechatFetcher {
       const value = toInt(
         payload.reward_amount_in_wecoin || payload.amount_in_wecoin || payload.reward_amount,
       );
+      // 礼物名：wxlivespy 用的是 payload.content，我们再兜几个常见字段名
       const giftName = String(
-        payload.reward_product_name || payload.product_name || payload.gift_name || "",
-      );
+        payload.reward_product_name ||
+          payload.product_name ||
+          payload.gift_name ||
+          payload.content ||
+          "",
+      ).trim();
       extra.msg_type = msgType;
       extra.combo = msgType === APP_MSG_TYPE_COMBO_GIFT;
       extra.reward_amount_in_wecoin = value;
+      // 连击礼物的次数在 combo_product_count 里，单次礼物在 reward_product_count
+      if (msgType === APP_MSG_TYPE_COMBO_GIFT) {
+        extra.combo_product_count = toInt(payload.combo_product_count);
+      }
       this.emit(EventKind.GIFT, {
-        user_id: username || openid,
+        user_id: openid || username,
         nickname,
         gift_id: giftId,
         gift_name: giftName,
@@ -748,7 +1139,7 @@ class WechatFetcher {
       extra.like_total = Math.max(0, this.lastLike);
       extra.msg_id = String(item.msgId || item.clientMsgId || "");
       this.emit(EventKind.LIKE, {
-        user_id: username || openid,
+        user_id: openid || username,
         nickname,
         content: "点赞",
         count,
@@ -758,24 +1149,98 @@ class WechatFetcher {
       extra.from_level = payload.from_level || payload.old_level;
       extra.to_level = payload.to_level || payload.new_level;
       this.emit(EventKind.LEVEL_UP, {
-        user_id: username || openid,
+        user_id: openid || username,
         nickname,
         extra,
       });
+    } else if (msgType === APP_MSG_TYPE_LIKE_MILESTONE) {
+      // 点赞播报：payload = {type:2, wording:"赞了直播100次", show_area, priority}
+      const wording = String(payload.wording || payload.content || "点赞").trim();
+      const matched = wording.match(/(\d+)\s*次/);
+      extra.msg_type = msgType;
+      extra.like_wording = wording;
+      extra.like_total = Math.max(0, this.lastLike);
+      extra.msg_id = String(item.msgId || item.clientMsgId || "");
+      this.emit(EventKind.LIKE, {
+        user_id: openid || username,
+        nickname,
+        content: wording,
+        count: matched ? toInt(matched[1]) : 1,
+        extra,
+      });
+    } else if (msgType === APP_MSG_TYPE_LOCATION) {
+      // 位置分享：payload = {location:{city, poiName, poiAddress}, content}
+      const location = payload.location || {};
+      const place = String(
+        location.poiName || location.poiAddress || location.city || "",
+      ).trim();
+      const city = String(location.city || "").trim();
+      const content = place
+        ? `[位置] ${place}${city && city !== place ? `（${city}）` : ""}`
+        : String(payload.content || "[位置]").trim();
+      extra.msg_type = msgType;
+      if (city) extra.city = city;
+      if (place) extra.place = place;
+      this.emit(EventKind.CHAT, {
+        user_id: openid || username,
+        nickname,
+        content,
+        extra,
+      });
+    } else if (msgType === APP_MSG_TYPE_SHARE_FRIEND) {
+      // 分享给微信好友：payload = {friend_username, friend_uin_list}
+      extra.msg_type = msgType;
+      const friend = String(payload.friend_username || "").trim();
+      if (friend) extra.friend_username = friend;
+      this.emit(EventKind.CHAT, {
+        user_id: openid || username,
+        nickname,
+        content: "[分享] 把直播间分享给了好友",
+        extra,
+      });
+    } else if (msgType === APP_MSG_TYPE_ANIMATION) {
+      // 动画通知（礼物特效等）：没有用户信息，属于系统消息，不上报也不转发
+      console.debug(`[wechat] 忽略动画通知类型 ${msgType}`);
     } else {
-      console.debug(`[wechat] 未处理的 appMsgList 类型: ${msgType}`);
+      // 未知类型：不再静默丢弃，本机上报一条 system 事件方便识别
+      // （system 事件不参与转发，不会污染公开看板）
+      this._reportUnknownType(`app:${msgType}`, `视频号未处理的 appMsgList 类型 ${msgType}`, item);
     }
+  }
+
+  /**
+   * 上报一条「未知消息类型」提示。
+   *
+   * 同一种类型只报一次，避免刷屏。事件类型是 ``system``，不参与转发。
+   *
+   * @param {string} key 类型标识（去重键）
+   * @param {string} content 提示文案
+   * @param {object} [item] 原始条目，用于附带摘要
+   */
+  _reportUnknownType(key, content, item) {
+    if (this.reportedUnknownTypes.has(key)) return;
+    this.reportedUnknownTypes.add(key);
+    console.debug(`[wechat] ${content}`);
+    const summary = summarizeItem(item);
+    this.emit(EventKind.SYSTEM, {
+      content: summary ? `${content}（${summary}）` : content,
+    });
   }
 
   /**
    * 解析直播间状态：在线人数、点赞总数等。
    *
-   * 视频号 ``live/msg`` 的真实字段（抓包实测）：
+   * 视频号 ``live/msg`` 的真实字段（抓包实测 + 参考
+   * https://github.com/fire4nt/wxlivespy 的 ``liveInfoFromObject``）：
    *
    * - ``data.curOnlineCount``      —— 实时在线人数
    * - ``data.liveInfo.onlineCnt``  —— 同上，liveInfo 里的镜像字段
    * - ``data.curParticipantCount`` —— 累计观看人数
    * - ``data.curLikeCnt`` / ``data.liveInfo.likeCnt`` —— 点赞总数
+   * - ``data.liveInfo.liveStatus`` —— 直播状态：1 直播中，2 已结束
+   * - ``data.liveInfo.rewardTotalAmountInWecoin`` —— 累计打赏金额（微信币）
+   * - ``data.liveInfo.nickname`` / ``headUrl`` —— 主播昵称与头像
+   * - ``data.liveInfo.liveId`` / ``startTime`` —— 直播场次标识与开播时间
    */
   _handleLiveInfo(data) {
     let liveInfo = data.liveInfo;
@@ -786,18 +1251,32 @@ class WechatFetcher {
       liveInfo = {};
     }
 
+    this._handleLiveStatus(liveInfo);
+
     // 实时在线人数
-    const watching = firstNotNone(
+    // 实测（抓包）：data.curOnlineCount 与 data.liveInfo.onlineCnt 同时存在且一致，
+    // 但个别版本只有一个；这里取所有候选里的最大值，避免某个字段为 0 时把人数吞掉。
+    const onlineCandidates = [
       data.curOnlineCount,
       liveInfo.onlineCnt,
       liveInfo.watchingCount,
       liveInfo.onlineCount,
       liveInfo.watching_count,
-    );
-    if (watching !== null) {
-      const count = toInt(watching);
-      if (count && count !== this.lastWatching) {
+    ]
+      .filter((value) => value !== null && value !== undefined && value !== "")
+      .map((value) => toInt(value))
+      .filter((value) => value > 0);
+    if (onlineCandidates.length) {
+      const count = Math.max(...onlineCandidates);
+      // 「变化立即上报 + 未变化按周期重发」：
+      // 后台看板的在线人数是实时推送的，没有历史兜底，
+      // 人数长时间不变时看板新打开就显示 0，必须定期重发。
+      const now = Date.now();
+      const changed = count !== this.lastWatching;
+      const stale = now - (this.lastWatchingAt || 0) >= this.onlineReportInterval;
+      if (changed || stale) {
         this.lastWatching = count;
+        this.lastWatchingAt = now;
         let content = `当前观看人数: ${count}`;
         const participants = toInt(data.curParticipantCount || 0);
         const extra = { viewer_notice: true };
@@ -829,9 +1308,66 @@ class WechatFetcher {
           content,
           total: likes,
           count: delta,
-          extra: { like_total: true },
+          // 点赞总数属于统计播报，本机看板看得见，但不往公开看板转发
+          extra: { like_total: true, forward_exclude: true },
         });
       }
+    }
+
+    // 累计打赏金额（微信币）——参考 wxlivespy 的 reward_total_amount_in_wecoin
+    const totalReward = firstNotNone(
+      liveInfo.rewardTotalAmountInWecoin,
+      liveInfo.reward_total_amount_in_wecoin,
+      data.curRewardAmountInWecoin,
+    );
+    if (totalReward !== null) {
+      const reward = toInt(totalReward);
+      if (reward && reward !== this.lastReward) {
+        const delta = this.lastReward > 0 ? reward - this.lastReward : 0;
+        this.lastReward = reward;
+        let content = `累计打赏: ${reward} 微信币`;
+        if (delta > 0) content += `（+${delta}）`;
+        this.emit(EventKind.STATS, {
+          content,
+          total: reward,
+          count: delta,
+          extra: { reward_total: true },
+        });
+      }
+    }
+  }
+
+  /**
+   * 上报直播状态（开播 / 关播）。
+   *
+   * ``liveInfo.liveStatus``：``1`` 表示直播中，``2`` 表示直播已结束。
+   * 只在状态变化时上报，避免每次长轮询都刷一条。
+   */
+  _handleLiveStatus(liveInfo) {
+    const status = toInt(liveInfo.liveStatus);
+    if (!status) return;
+    if (status === this.lastLiveStatus) return;
+    this.lastLiveStatus = status;
+
+    // 记录主播信息，附在状态事件里
+    const nickname = String(liveInfo.nickname || liveInfo.hostNickname || "").trim();
+    const headUrl = String(liveInfo.headUrl || liveInfo.head_url || "").trim();
+    const liveId = String(liveInfo.liveId || liveInfo.live_id || "").trim();
+    const startTime = toInt(liveInfo.startTime || liveInfo.start_time || 0);
+
+    const extra = {};
+    if (liveId) extra.live_id = liveId;
+    if (nickname) extra.nickname = nickname;
+    if (headUrl) extra.head_url = headUrl;
+    if (startTime) extra.start_time = startTime;
+
+    if (status === 1) {
+      this.emit(EventKind.STATUS, {
+        content: nickname ? `直播中：${nickname}` : "直播中",
+        extra,
+      });
+    } else if (status === 2) {
+      this.emit(EventKind.STATUS, { content: "直播已结束", extra });
     }
   }
 
@@ -868,7 +1404,10 @@ module.exports = {
   Fetcher: WechatFetcher,
   WechatFetcher,
   decodeOpenid,
+  decodeSecOpenid,
   decodePayload,
+  userFields,
+  OpenIdCache,
   DEFAULT_SPY_URL,
   LIVE_MSG_PATH,
 };

@@ -196,10 +196,13 @@ class KuaishouFetcher {
     this.pullCycle = DEFAULT_PULL_CYCLE;
     this.lastWatchingCount = -1;
     this.giftNames = new Map();
+    /** 是否已停止：停止后不再派发事件（避免「停止监听」后还转发尾巴消息）。 */
+    this.stopped = false;
 
     this.ws = null;
     this.wsTask = null;
-    this.wsEnabled = Boolean(this.config.cookie);
+    // WebSocket 通道可用性：cookie 与 kww 缺一不可（判据见 _hasWsCredentials）
+    this.wsEnabled = this._hasWsCredentials();
     this.tokenCache = null;
     /** WebSocket 通道取 token 失败时置位，由主流程执行凭据刷新。 */
     this.refreshRequested = false;
@@ -244,6 +247,8 @@ class KuaishouFetcher {
 
   /** 构造并派发一条事件。 */
   emit(kind, fields = {}) {
+    // 停止之后不再派发：否则「停止监听」之后还会把尾巴消息转发出去
+    if (this.stopped) return null;
     const event = createEvent(this.platform, this.room, kind, fields);
     try {
       this.onEvent(event);
@@ -262,11 +267,44 @@ class KuaishouFetcher {
   /* 扫码登录                                                            */
   /* ------------------------------------------------------------------ */
 
-  /** 是否已有可用于 WebSocket 通道的凭据（Cookie 与 kww 缺一不可）。 */
+  /**
+   * 是否已有可用于 WebSocket 通道的凭据（Cookie 与 kww 缺一不可）。
+   *
+   * cookie 与 kww 都要有——只有 cookie 没有 kww 时服务端会判成异常流量。
+   * 两处都要查：配置（``config.json``）与凭据文件（``ks_creds.json``）。
+   *
+   * 凭据文件这一路很关键：**打包版的数据目录和源码目录是分开的**，
+   * 扫码登录成功后凭据先落在凭据文件里，配置可能还没同步。
+   */
   _hasWsCredentials() {
-    const cookie = String(this.config.cookie || "").trim();
-    const kww = String(this.config.kww || "").trim();
+    const creds = this._readCredentials();
+    const cookie = String(creds.cookie || "").trim();
+    const kww = String(creds.kww || "").trim();
     return Boolean(cookie && kww);
+  }
+
+  /**
+   * 读取当前可用的凭据。
+   *
+   * 配置里的优先（用户在管理页手工填的更可信），
+   * 配置里缺的部分用凭据文件补上。
+   *
+   * @returns {{cookie: string, kww: string}}
+   */
+  _readCredentials() {
+    let cookie = String(this.config.cookie || "").trim();
+    let kww = String(this.config.kww || "").trim();
+
+    const credsFile = this.config.creds_file;
+    if (!credsFile || !fs.existsSync(credsFile)) return { cookie, kww };
+    try {
+      const data = JSON.parse(fs.readFileSync(credsFile, "utf-8"));
+      if (!cookie) cookie = String((data && data.cookie) || "").trim();
+      if (!kww) kww = String((data && data.kww) || "").trim();
+    } catch (err) {
+      console.debug(`[kuaishou] 凭据文件读取失败: ${err.message}`);
+    }
+    return { cookie, kww };
   }
 
   /** 取一份已有的登录态 cookie（优先配置，其次凭据文件）。 */
@@ -460,6 +498,8 @@ class KuaishouFetcher {
 
   /** 停止抓取。 */
   async stop() {
+    // 先置停止标记：停止后到达的消息不再派发
+    this.stopped = true;
     this.signal.stop();
     if (this.ws) {
       try {

@@ -461,6 +461,19 @@
       </div>
       <div class="settings-hint">启用后，抓取到的弹幕会以 POST JSON 实时推送到该地址；保存后立即生效，无需重启抓取。</div>
       <div class="settings-status" id="fwdStatus">正在读取当前设置…</div>
+      <div class="settings-section">快手登录态</div>
+      <div class="field-row">
+        <label for="ksImportDir">源码目录</label>
+        <input id="ksImportDir" type="text" placeholder="E:\直播弹幕项目\node-danmu" spellcheck="false">
+      </div>
+      <div class="settings-hint">
+        快手的弹幕必须登录才能抓取（匿名会被服务端拒绝）。打包版与源码版的数据目录不同，
+        扫码登录得到的凭据不会自动带过去——在这里填源码项目目录，点「导入」即可复用。
+      </div>
+      <div class="field-row">
+        <button class="btn" id="ksImportBtn">导入快手凭据</button>
+        <span class="settings-status" id="ksImportStatus">—</span>
+      </div>
     </div>
     <div class="settings-footer">
       <button class="btn" id="cancelSettings">取消</button>
@@ -649,6 +662,11 @@ function dispatch(name, args) {
       }).then(s => s.error ? s : { ok: true, settings: s.forward, warning: s.warning });
     case 'get_events_for_export':
       return request('/api/export/preview?' + qs({ platforms: args[0], kinds: args[1] }));
+    case 'import_kuaishou_credentials':
+      return request('/api/kuaishou/import-credentials', {
+        method: 'POST',
+        body: JSON.stringify({ dir: args[0] }),
+      });
     default:
       return Promise.reject(new Error('未知接口 ' + name));
   }
@@ -693,6 +711,20 @@ function openSettings() {
       ? '当前生效：' + s.url + ' · 已发送 ' + (stats.sent || 0) + ' 条，失败 ' + (stats.failed || 0) + ' 条'
       : (s.enabled ? '配置已启用，等待事件' : '当前未启用转发');
   });
+  // 显示快手登录态状态——没登录就没法抓弹幕
+  request('/api/settings').then(s => {
+    const st = document.getElementById('ksImportStatus');
+    if (!st || !s || !s.config) return;
+    const ks = s.config.kuaishou || {};
+    const logged = !!(ks.cookie && ks.kww);
+    st.textContent = logged
+      ? '已登录（凭据已就绪）'
+      : '未登录——快手弹幕必须登录才能抓取';
+    if (!logged && !document.getElementById('ksImportDir').value) {
+      // 填个大概路径，用户改成自己实际的即可
+      document.getElementById('ksImportDir').placeholder = 'E:\\直播弹幕项目\\node-danmu';
+    }
+  }).catch(() => {});
 }
 function closeSettings() { settingsModal.classList.remove('open'); }
 function saveSettings() {
@@ -721,6 +753,23 @@ document.getElementById('dashboardBtn').onclick = () => window.open('/dashboard/
 document.getElementById('closeSettings').onclick = closeSettings;
 document.getElementById('cancelSettings').onclick = closeSettings;
 document.getElementById('saveSettings').onclick = saveSettings;
+
+/* ---------- 导入快手登录凭据 ---------- */
+document.getElementById('ksImportBtn').onclick = () => {
+  const dir = document.getElementById('ksImportDir').value.trim();
+  const status = document.getElementById('ksImportStatus');
+  if (!dir) {
+    status.textContent = '请先填写源码项目目录';
+    return;
+  }
+  status.textContent = '正在导入…';
+  api('import_kuaishou_credentials', dir).then(res => {
+    if (!res) { status.textContent = '导入失败'; return; }
+    if (res.error) { status.textContent = res.error; toast('导入失败：' + res.error); return; }
+    status.textContent = '导入成功：' + res.source;
+    toast('快手凭据已导入，重启快手房间后生效');
+  });
+};
 settingsModal.addEventListener('click', e => {
   if (e.target === settingsModal) closeSettings();
 });
