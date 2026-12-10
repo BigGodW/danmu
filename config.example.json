@@ -1,0 +1,36 @@
+{
+  "douyin": {
+    "cookie": "ttwid=xxx; msToken=xxx",
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0"
+  },
+  "kuaishou": {
+    "cookie": "did=web_xxx; kwfv1=xxx; kwssectoken=xxx",
+    "kww": "浏览器 window.kwpsec.getData() 生成的签名头",
+    "ws_token": "",
+    "ws_url": "",
+    "ws_live_stream_id": "",
+    "creds_file": "./ks_creds.json",
+    "refresh_token": false,
+    "user_agent": "Mozilla/5.0 (Linux; Android 16; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36",
+    "room_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+    "browser_login": true,
+    "user_data_dir": "./.ks_profile",
+    "headless": false,
+    "background_mode": "minimize",
+    "login_timeout": 300,
+    "credential_refresh_interval": 60
+  },
+  "wechat": {
+    "spy_url": "https://channels.weixin.qq.com/platform/live/liveBuild",
+    "user_data_dir": "./.chrome_profile",
+    "headless": false,
+    "navigation_timeout": 60000,
+    "background_mode": "minimize"
+  },
+  "forward": {
+    "enabled": false,
+    "url": "http://127.0.0.1:8787/api/events",
+    "timeout": 3,
+    "min_interval": 0
+  }
+}

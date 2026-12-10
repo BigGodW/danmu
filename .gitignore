@@ -1,0 +1,18 @@
+node_modules/
+npm-debug.log*
+
+# 运行时数据
+config.json
+rooms.json
+ks_creds.json
+export_*.json
+export_*.csv
+
+# 浏览器 profile
+.chrome_profile/
+.ks_profile/
+.profile/
+
+# 打包产物
+dist/
+*.log

@@ -1,0 +1,263 @@
+"use strict";
+
+/**
+ * 房间监控编排。
+ *
+ * 负责：
+ * - 按房间启停抓取器，并跟踪运行状态（事件数、错误、启动时间）；
+ * - 把抓取到的事件统一交给上层（存储 / 广播 / 转发）；
+ * - 维护房间列表（增删改查、持久化）。
+ */
+
+const { RoomItem, RoomStore } = require("./rooms");
+const { createFetcher, resolvePlatform } = require("./platforms");
+
+/** 一个房间的运行状态。 */
+class RoomState {
+  constructor(item) {
+    this.item = item;
+    this.fetcher = null;
+    this.task = null;
+    this.eventCount = 0;
+    this.startedAt = 0;
+    this.error = "";
+    this.status = "stopped"; // stopped | starting | running | error
+  }
+
+  toDict() {
+    return {
+      platform: this.item.platform,
+      room: this.item.room,
+      note: this.item.note,
+      enabled: this.item.enabled,
+      label: this.item.label(),
+      status: this.status,
+      running: this.status === "running" || this.status === "starting",
+      eventCount: this.eventCount,
+      startedAt: this.startedAt,
+      error: this.error,
+    };
+  }
+}
+
+class Monitor {
+  /**
+   * @param {{config: object, roomStore: RoomStore, onEvent: Function}} options
+   */
+  constructor(options = {}) {
+    this.config = options.config;
+    this.roomStore = options.roomStore || new RoomStore(options.roomsFile);
+    this.onEvent = options.onEvent || (() => {});
+    /** key -> RoomState */
+    this.states = new Map();
+  }
+
+  /** 读取房间列表。 */
+  listRooms() {
+    return this.roomStore.load();
+  }
+
+  /** 保存房间列表。 */
+  saveRooms(rooms) {
+    return this.roomStore.save(rooms);
+  }
+
+  /** 新增房间；房间号重复时返回已存在项。 */
+  addRoom(platform, room, note = "") {
+    const key = resolvePlatform(platform);
+    if (!key) return { ok: false, error: `未知平台：${platform}` };
+    // 视频号抓的是「当前正在直播」的频道，不需要房间号，用占位符代替
+    const roomId = key === "wechat" ? String(room || "").trim() || "wechat-live" : String(room || "").trim();
+    if (!roomId) return { ok: false, error: "房间号不能为空" };
+
+    const rooms = this.listRooms();
+    if (rooms.some((item) => item.platform === key && item.room === roomId)) {
+      return { ok: false, error: "该房间已存在" };
+    }
+    rooms.push(new RoomItem({ platform: key, room: roomId, note: String(note || "") }));
+    this.saveRooms(rooms);
+    return { ok: true, rooms };
+  }
+
+  /** 修改房间（房间号或备注）。 */
+  updateRoom(platform, room, patch = {}) {
+    const key = resolvePlatform(platform);
+    if (!key) return { ok: false, error: `未知平台：${platform}` };
+    const rooms = this.listRooms();
+    const target = rooms.find((item) => item.platform === key && item.room === String(room || ""));
+    if (!target) return { ok: false, error: "房间不存在" };
+
+    if (patch.room !== undefined && patch.room !== null) {
+      let newRoom = String(patch.room).trim();
+      // 视频号无需房间号，留空时沿用占位符
+      if (!newRoom && key === "wechat") newRoom = "wechat-live";
+      if (!newRoom) return { ok: false, error: "房间号不能为空" };
+      if (rooms.some((item) => item !== target && item.platform === key && item.room === newRoom)) {
+        return { ok: false, error: "该房间已存在" };
+      }
+      // 运行中的房间改号需要重启抓取
+      if (newRoom !== target.room) {
+        this.stopRoom(key, target.room);
+        target.room = newRoom;
+      }
+    }
+    if (patch.note !== undefined) target.note = String(patch.note || "");
+    if (patch.enabled !== undefined) target.enabled = Boolean(patch.enabled);
+
+    this.saveRooms(rooms);
+    return { ok: true, rooms, room: target.toDict() };
+  }
+
+  /** 删除房间（同时停止抓取）。 */
+  removeRoom(platform, room) {
+    const key = resolvePlatform(platform);
+    if (!key) return { ok: false, error: `未知平台：${platform}` };
+    this.stopRoom(key, String(room || ""));
+    const rooms = this.listRooms();
+    const next = rooms.filter((item) => !(item.platform === key && item.room === String(room || "")));
+    if (next.length === rooms.length) return { ok: false, error: "房间不存在" };
+    this.saveRooms(next);
+    return { ok: true, rooms: next };
+  }
+
+  /**
+   * 启动一个房间的抓取。
+   *
+   * @param {string} platform 平台
+   * @param {string} room 房间号
+   * @returns {{ok: boolean, error?: string}}
+   */
+  async startRoom(platform, room) {
+    const key = resolvePlatform(platform);
+    if (!key) return { ok: false, error: `未知平台：${platform}` };
+    const roomId = String(room || "").trim();
+    if (!roomId) return { ok: false, error: "房间号不能为空" };
+
+    const stateKey = `${key}|${roomId}`;
+    const existing = this.states.get(stateKey);
+    if (existing && (existing.status === "running" || existing.status === "starting")) {
+      return { ok: true, already: true, state: existing.toDict() };
+    }
+
+    const state = new RoomState(new RoomItem({ platform: key, room: roomId }));
+    state.status = "starting";
+    this.states.set(stateKey, state);
+
+    const section = { ...this.config.section(key) };
+    // 抓取器需要知道配置文件位置，登录成功后才能把凭据写回去
+    section.config_path = this.config.path;
+    let fetcher;
+    try {
+      fetcher = createFetcher(key, {
+        room: roomId,
+        config: section,
+        onEvent: (event) => this._handleEvent(state, event),
+      });
+    } catch (err) {
+      state.status = "error";
+      state.error = err.message;
+      return { ok: false, error: err.message };
+    }
+
+    state.fetcher = fetcher;
+    state.task = (async () => {
+      try {
+        await fetcher.start();
+      } catch (err) {
+        state.status = "error";
+        state.error = String(err.message || err);
+        console.error(`[monitor] ${key}/${roomId} 抓取异常：${state.error}`);
+      } finally {
+        if (state.status !== "error") state.status = "stopped";
+        state.task = null;
+      }
+    })();
+
+    // 让 start() 里的首次连接有机会跑起来
+    await new Promise((resolve) => setImmediate(resolve));
+    if (state.status === "starting") state.status = "running";
+    return { ok: true, state: state.toDict() };
+  }
+
+  /** 停止一个房间的抓取。 */
+  async stopRoom(platform, room) {
+    const key = resolvePlatform(platform);
+    if (!key) return { ok: false, error: `未知平台：${platform}` };
+    const stateKey = `${key}|${String(room || "")}`;
+    const state = this.states.get(stateKey);
+    if (!state) return { ok: true, stopped: false };
+    try {
+      if (state.fetcher && typeof state.fetcher.stop === "function") {
+        await state.fetcher.stop();
+      }
+    } catch (err) {
+      console.warn(`[monitor] 停止 ${stateKey} 失败：${err.message}`);
+    }
+    if (state.task) {
+      try {
+        await state.task;
+      } catch {
+        /* 忽略任务异常，错误已记录在 state.error */
+      }
+    }
+    state.status = "stopped";
+    state.fetcher = null;
+    this.states.delete(stateKey);
+    return { ok: true, stopped: true };
+  }
+
+  /** 启动所有已启用的房间。 */
+  async startAll() {
+    const rooms = this.listRooms().filter((item) => item.enabled);
+    const results = [];
+    for (const item of rooms) {
+      results.push(await this.startRoom(item.platform, item.room));
+    }
+    return { ok: true, results };
+  }
+
+  /** 停止所有房间。 */
+  async stopAll() {
+    for (const stateKey of Array.from(this.states.keys())) {
+      const [platform, room] = stateKey.split("|");
+      await this.stopRoom(platform, room);
+    }
+    return { ok: true };
+  }
+
+  /** 全部房间的运行状态。 */
+  state() {
+    const rooms = this.listRooms();
+    return rooms.map((item) => {
+      const state = this.states.get(item.key());
+      if (state) return state.toDict();
+      return new RoomState(item).toDict();
+    });
+  }
+
+  /** 当前正在运行的房间数量。 */
+  runningCount() {
+    let count = 0;
+    for (const state of this.states.values()) {
+      if (state.status === "running" || state.status === "starting") count += 1;
+    }
+    return count;
+  }
+
+  /** 停止所有抓取器（进程退出时调用）。 */
+  async dispose() {
+    await this.stopAll();
+  }
+
+  /** 内部：处理抓取器抛来的事件。 */
+  _handleEvent(state, event) {
+    state.eventCount += 1;
+    try {
+      this.onEvent(event);
+    } catch (err) {
+      console.warn(`[monitor] 事件处理失败：${err.message}`);
+    }
+  }
+}
+
+module.exports = { Monitor, RoomState };
