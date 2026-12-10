@@ -40,12 +40,16 @@ npm start
 后台重启即失效），所以**刷新页面后不用等下一次人数上报就有数字**；
 `DELETE /api/clear` 会把人数一起清掉，等下一次人数上报再恢复。
 
+房间被停止（手动点停止，或主播下播导致抓取结束）时，后台会清掉该房间的人数，
+并广播一条 `online: 0` 的更新，前端据此把该房间从平台标签里移除——
+避免看板一直显示「已经停掉的直播间还有几万人在线」。
+
 ## 常用命令
 
 ```bash
 npm start              # 启动后台
 npm run dev            # 带 --watch 的开发模式
-npm test               # 单元测试（101 项）
+npm test               # 单元测试（104 项）
 npm run test:browser   # 浏览器冒烟测试（真实 Chromium 跑一遍完整链路）
 npm run build:web      # 重新构建 Vue 看板
 npm run electron       # Electron 开发模式（不打包，直接起窗口）

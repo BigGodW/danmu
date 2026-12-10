@@ -241,10 +241,23 @@ async function startApp(options = {}) {
     // 房间停止后，把转发队列里该房间已排队的消息丢掉，
     // 否则「停止监听」之后服务器还会继续收到这个房间的弹幕
     onRoomStopped: (platform, room) => {
-      if (!forwarder) return;
-      const removed = forwarder.purgeRoom(platform, room);
-      if (removed && !quiet) {
-        console.log(`[init] ${platform}/${room} 已停止，丢弃待转发消息 ${removed} 条`);
+      // 该房间不会再有人数上报了，旧的在线人数作废，
+      // 否则看板会一直显示「已经停掉的直播间还有几万人在线」
+      store.clearRoomOnline(platform, room);
+      if (server) {
+        server.broadcast({
+          type: "event",
+          events: [],
+          stats: store.stats(),
+          // online 为 0 表示「该房间已没有在线人数」，前端据此移除这个房间
+          onlineUpdates: [{ platform, room, online: 0, updatedAt: Date.now() }],
+        });
+      }
+      if (forwarder) {
+        const removed = forwarder.purgeRoom(platform, room);
+        if (removed && !quiet) {
+          console.log(`[init] ${platform}/${room} 已停止，丢弃待转发消息 ${removed} 条`);
+        }
       }
     },
   });

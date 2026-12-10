@@ -232,6 +232,20 @@ class EventStore {
   }
 
   /**
+   * 清掉某个房间的实时在线人数。
+   *
+   * 房间停止监听（或主播下播）后不会再有人数上报，残留的旧数字会让看板
+   * 显示「已经没人看的直播间还有几万人在线」，所以要主动作废。
+   *
+   * @param {string} platform 平台
+   * @param {string} room 房间号
+   * @returns {boolean} 是否真的清掉了
+   */
+  clearRoomOnline(platform, room) {
+    return this.roomOnline.delete(`${platform}|${room}`);
+  }
+
+  /**
    * 当前所有房间的实时在线人数。
    *
    * 用于给新连接的前端补一份现值：前端刷新页面后不必等到下一次人数上报

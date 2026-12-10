@@ -775,3 +775,83 @@ test("看板在线人数：新连接会收到当前在线人数补发", async ()
     }
   });
 });
+
+test("EventStore：清掉房间后该房间的在线人数作废", () => {
+  const store = new EventStore(10);
+  store.push({ platform: "wechat", room: "wx", kind: "stats", online: 50 });
+  store.push({ platform: "wechat", room: "wx2", kind: "stats", online: 30 });
+  assert.strictEqual(store.roomBreakdown("wechat").length, 2);
+
+  assert.strictEqual(store.clearRoomOnline("wechat", "wx"), true);
+  assert.strictEqual(store.clearRoomOnline("wechat", "wx"), false, "重复清理应返回 false");
+  const rooms = store.roomBreakdown("wechat");
+  assert.strictEqual(rooms.length, 1);
+  assert.strictEqual(rooms[0].room, "wx2");
+  // 统计里的平台在线人数也应同步变化
+  assert.strictEqual(store.stats().platforms[0].online, 30);
+});
+
+test("Monitor：抓取自行结束（下播）也会通知上层，且只通知一次", async () => {
+  const stopped = [];
+  const monitor = new Monitor({
+    config: { section: () => ({}) },
+    roomStore: { load: () => [], save: () => {} },
+    onRoomStopped: (platform, room) => stopped.push(`${platform}|${room}`),
+    // 假抓取器：start() 立刻结束，等价于「主播下播 / 连接断开」
+    createFetcher: () => ({ start: async () => {}, stop: async () => {} }),
+  });
+
+  await monitor.startRoom("wechat", "wx-room");
+  // 等抓取任务的 finally 跑完
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepStrictEqual(stopped, ["wechat|wx-room"], "抓取结束应通知上层清理");
+
+  // 再手动停一次，不应重复通知
+  await monitor.stopRoom("wechat", "wx-room");
+  assert.strictEqual(stopped.length, 1, "同一房间只通知一次");
+});
+
+test("看板在线人数：房间停止后人数归零并广播", async () => {
+  const { startApp } = require("../src/app");
+  const dataDir = tmpDir();
+  let app = null;
+  try {
+    app = await startApp({ dataDir, port: 0, host: "127.0.0.1", quiet: true });
+    const messages = [];
+    app.server.broadcast = (message) => messages.push(message);
+
+    // 先模拟一次带在线人数的抓取事件
+    app.monitor.onEvent({
+      platform: "wechat",
+      room: "wx-room",
+      kind: "stats",
+      content: "当前观看人数：66",
+      online: 66,
+    });
+    assert.strictEqual(app.store.stats().platforms[0].online, 66);
+
+    // 注入一个假的运行态，避免真的去连直播间
+    app.monitor.states.set("wechat|wx-room", {
+      status: "running",
+      fetcher: { stop: async () => {} },
+      task: null,
+    });
+    await app.monitor.stopRoom("wechat", "wx-room");
+
+    // 存储里的房间人数应被清掉（平台条目仍在，事件数没变）
+    const platforms = app.store.stats().platforms;
+    assert.strictEqual(platforms.length, 1);
+    assert.strictEqual(platforms[0].online, 0, "该房间的人数应作废");
+    assert.strictEqual(platforms[0].rooms.length, 0, "房间明细里不应再有该房间");
+    // 并广播一条 online = 0 的更新，前端据此移除该房间
+    const last = messages[messages.length - 1];
+    assert.ok(Array.isArray(last.onlineUpdates));
+    assert.strictEqual(last.onlineUpdates.length, 1);
+    assert.strictEqual(last.onlineUpdates[0].platform, "wechat");
+    assert.strictEqual(last.onlineUpdates[0].room, "wx-room");
+    assert.strictEqual(last.onlineUpdates[0].online, 0);
+  } finally {
+    if (app) await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

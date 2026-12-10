@@ -55,8 +55,13 @@ export function useDanmaku () {
       const platform = update && update.platform
       if (!platform) continue
       const online = Number(update.online)
-      if (!Number.isFinite(online) || online <= 0) continue
+      if (!Number.isFinite(online)) continue
       const key = `${platform}|${update.room || ''}`
+      if (online <= 0) {
+        // 后台告知该房间已没有在线人数（停止监听 / 主播下播）：移除这个房间
+        delete onlineRooms.value[key]
+        continue
+      }
       onlineRooms.value[key] = {
         room: update.room || '',
         online,

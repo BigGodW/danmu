@@ -22,6 +22,8 @@ class RoomState {
     this.startedAt = 0;
     this.error = "";
     this.status = "stopped"; // stopped | starting | running | error
+    /** 是否已经通知过「本房间已结束」，避免重复清理 */
+    this.stopNotified = false;
   }
 
   toDict() {
@@ -54,6 +56,8 @@ class Monitor {
      * @param {string} room 房间号
      */
     this.onRoomStopped = options.onRoomStopped || (() => {});
+    /** 抓取器工厂（测试时可注入假的抓取器） */
+    this.createFetcher = options.createFetcher || createFetcher;
     /** key -> RoomState */
     this.states = new Map();
   }
@@ -154,7 +158,7 @@ class Monitor {
     section.config_path = this.config.path;
     let fetcher;
     try {
-      fetcher = createFetcher(key, {
+      fetcher = this.createFetcher(key, {
         room: roomId,
         config: section,
         onEvent: (event) => this._handleEvent(state, event),
@@ -176,6 +180,9 @@ class Monitor {
       } finally {
         if (state.status !== "error") state.status = "stopped";
         state.task = null;
+        // 抓取自行结束（主播下播 / 连接断开 / 登录失败）：
+        // 房间已经没有数据了，通知上层清理残留（转发队列、在线人数）
+        this._notifyRoomStopped(state, key, roomId);
       }
     })();
 
@@ -211,12 +218,23 @@ class Monitor {
     this.states.delete(stateKey);
     // 通知上层：这个房间已经停了，排队待发的消息不要再发出去。
     // 抓取器在 stop() 里已置停止标记，之后不会再产生新事件，所以清一次就够。
-    this._notifyRoomStopped(key, String(room || ""));
+    this._notifyRoomStopped(state, key, String(room || ""));
     return { ok: true, stopped: true };
   }
 
-  /** 通知上层某个房间已停止。 */
-  _notifyRoomStopped(platform, room) {
+  /**
+   * 通知上层某个房间已经结束（只会通知一次）。
+   *
+   * 「手动停止」和「抓取自行结束」可能先后发生（比如下播时刚好点了停止），
+   * 用 ``state.stopNotified`` 保证只清理一次。
+   *
+   * @param {object} state 房间状态
+   * @param {string} platform 平台
+   * @param {string} room 房间号
+   */
+  _notifyRoomStopped(state, platform, room) {
+    if (state && state.stopNotified) return;
+    if (state) state.stopNotified = true;
     try {
       this.onRoomStopped(platform, room);
     } catch (err) {
