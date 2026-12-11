@@ -18,7 +18,6 @@ const { EventStore, PLATFORMS, buildOnlineUpdates } = require("./store");
 const { PLATFORM_LABELS, EXPORT_KIND_LABELS } = require("./rooms");
 const { resolvePlatform } = require("./platforms");
 const { resolveResource } = require("./resources");
-const { findCredentialsInDir, writeCredentialsFile, normalizeDir } = require("./credentials");
 const exporter = require("./exporter");
 
 const MIME = {
@@ -478,47 +477,6 @@ function createServer(options = {}) {
       const result = { ok: true };
       if (warning) result.warning = warning;
       return result;
-    },
-
-    /**
-     * 从指定目录导入快手登录凭据。
-     *
-     * **背景**：打包版与源码版的数据目录是分开的（源码用项目根目录，
-     * 打包后用 ``userData/data``）。源码版扫码登录得到的 cookie / kww
-     * 不会自动出现在打包版里，而快手弹幕**必须**登录才能抓
-     * （匿名请求 ``websocketinfo`` 恒返回 ``result=2``），
-     * 于是表现为「exe 版获取失败，npm start 正常」。
-     *
-     * 这个接口让用户直接指定源码目录完成一次性导入。
-     */
-    "POST /api/kuaishou/import-credentials": async (req) => {
-      const body = (await readJson(req)) || {};
-      const dir = normalizeDir(body.dir);
-      if (!dir) return { ok: false, error: "请指定源码项目目录" };
-
-      const imported = findCredentialsInDir(dir);
-      if (!imported) {
-        return {
-          ok: false,
-          error: `在 ${dir} 里没找到可用的快手凭据（需要 cookie 与 kww）`,
-        };
-      }
-
-      config.set("kuaishou.cookie", imported.cookie);
-      config.set("kuaishou.kww", imported.kww);
-      if (imported.user_agent) config.set("kuaishou.room_user_agent", imported.user_agent);
-
-      // 凭据文件也写一份，保证下次启动直接可用
-      const credsFile = config.get("kuaishou.creds_file");
-      if (credsFile) writeCredentialsFile(credsFile, imported);
-
-      try {
-        config.save();
-      } catch (err) {
-        return { ok: false, error: `凭据已导入，但写入配置失败：${err.message}` };
-      }
-      console.log(`[api] 已从 ${imported.source} 导入快手登录凭据`);
-      return { ok: true, source: imported.source };
     },
 
     /** 导出（下载） */

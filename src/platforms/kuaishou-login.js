@@ -79,61 +79,78 @@ const POLL_INTERVAL = 8;
 /** 登录后重新导出 kww 的间隔（秒）。 */
 const DEFAULT_REFRESH_INTERVAL = 60;
 
-/** 点击「登录」按钮以唤出扫码框的脚本。 */
-const CLICK_LOGIN_SCRIPT = `() => {
-    const vis = (el) => {
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return false;
-        const style = getComputedStyle(el);
-        return style.visibility !== 'hidden'
-            && style.display !== 'none'
-            && style.opacity !== '0';
-    };
-    // 找文本恰好是「登录」的可见叶子节点
-    const nodes = Array.from(
-        document.querySelectorAll('a,button,span,div,i')
-    ).filter(el => {
-        if (!vis(el)) return false;
-        const text = (el.textContent || '').trim();
-        return text === '登录' && el.children.length === 0;
-    });
-    if (!nodes.length) return false;
-    // 优先点右上角那个（导航栏里的），取 DOM 靠后的一般是页头
-    nodes[nodes.length - 1].click();
-    return true;
-}`;
+/**
+ * 点击「登录」按钮以唤出扫码框。
+ *
+ * **必须是函数，不能写成字符串**：实测 Playwright 的
+ * ``page.evaluate('() => {...}')`` 对这类含中文正则的脚本会返回 undefined，
+ * 导致「点了登录」其实没点，最后卡在等一个根本没弹出的二维码。
+ */
+function clickLoginButton() {
+  const vis = (el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const style = getComputedStyle(el);
+    return (
+      style.visibility !== "hidden" &&
+      style.display !== "none" &&
+      style.opacity !== "0"
+    );
+  };
+  // 页面文案可能是「登录 / 登入 / Sign in」，也可能带图标，放宽匹配
+  const LABEL = /^(登录|登入|Sign in|Log in)$/i;
+  const leaves = Array.from(document.querySelectorAll("a,button,span,div,i")).filter(
+    (el) => {
+      if (!vis(el)) return false;
+      const text = (el.textContent || "").trim();
+      return LABEL.test(text) && el.children.length === 0;
+    },
+  );
+  if (!leaves.length) return false;
+  // DOM 靠后的一般是页头右上角的登录入口
+  leaves[leaves.length - 1].click();
+  return true;
+}
+const CLICK_LOGIN_SCRIPT = clickLoginButton;
 
-/** 读取扫码框状态的脚本（仅用于给用户提示，不作为登录判据）。 */
-const QR_STATE_SCRIPT = `() => {
-    const out = {qrVisible: false, hasScanGuide: false, tooFast: false};
-    try {
-        const text = (document.body && document.body.innerText) || '';
-        out.hasScanGuide = text.indexOf('扫一扫') >= 0;
-        out.tooFast = text.indexOf('请求过快') >= 0;
-        const vis = (el) => {
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) return false;
-            const style = getComputedStyle(el);
-            return style.visibility !== 'hidden'
-                && style.display !== 'none'
-                && style.opacity !== '0';
-        };
-        const nodes = Array.from(
-            document.querySelectorAll('img,canvas,div,span')
-        );
-        for (const el of nodes) {
-            const src = el.src || '';
-            const cls = el.className || '';
-            if (typeof cls !== 'string') continue;
-            const looksLikeQr = src.indexOf('qrcode') >= 0
-                || cls.indexOf('qrcode') >= 0
-                || cls.indexOf('qr_code') >= 0
-                || cls.indexOf('qr_') >= 0;
-            if (looksLikeQr && vis(el)) { out.qrVisible = true; break; }
-        }
-    } catch (e) { /* ignore */ }
-    return out;
-}`;
+/** 读取扫码框状态（仅用于给用户提示，不作为登录判据）。同样必须是函数。 */
+function readQrState() {
+  const out = { qrVisible: false, hasScanGuide: false, tooFast: false };
+  try {
+    const text = (document.body && document.body.innerText) || "";
+    out.hasScanGuide = text.indexOf("扫一扫") >= 0;
+    out.tooFast = text.indexOf("请求过快") >= 0;
+    const vis = (el) => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const style = getComputedStyle(el);
+      return (
+        style.visibility !== "hidden" &&
+        style.display !== "none" &&
+        style.opacity !== "0"
+      );
+    };
+    const nodes = Array.from(document.querySelectorAll("img,canvas,div,span"));
+    for (const el of nodes) {
+      const src = el.src || "";
+      const cls = el.className || "";
+      if (typeof cls !== "string") continue;
+      const looksLikeQr =
+        src.indexOf("qrcode") >= 0 ||
+        cls.indexOf("qrcode") >= 0 ||
+        cls.indexOf("qr_code") >= 0 ||
+        cls.indexOf("qr_") >= 0;
+      if (looksLikeQr && vis(el)) {
+        out.qrVisible = true;
+        break;
+      }
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  return out;
+}
+const QR_STATE_SCRIPT = readQrState;
 
 /** 可被 catch 的登录错误。 */
 class KuaishouLoginError extends Error {}
@@ -153,6 +170,7 @@ class KuaishouBrowserLogin {
    * @param {Function} [options.onStatus] 状态回调
    * @param {Function} [options.onCredentials] 凭据回调
    * @param {Function} [options.shouldStop] 返回 true 表示应中止
+   * @param {Function} [options.sessionFactory] 浏览器会话工厂（测试注入用）
    */
   constructor(options = {}) {
     this.room = String(options.room || "");
@@ -166,6 +184,8 @@ class KuaishouBrowserLogin {
     this.onStatus = options.onStatus || null;
     this.onCredentials = options.onCredentials || null;
     this.shouldStop = options.shouldStop || null;
+    this.sessionFactory =
+      options.sessionFactory || ((opts) => new BrowserSession(opts));
 
     this.session = null;
     this.loggedIn = false;
@@ -195,30 +215,76 @@ class KuaishouBrowserLogin {
   }
 
   /**
-   * 打开浏览器并等待扫码登录，返回凭据。
+   * 打开浏览器 → 判断登录状态 → 取回登录凭据 → **立即关闭浏览器**。
    *
-   * 成功后浏览器**不会关闭**——它会留在后台用于定期刷新 ``kww``。
+   * 流程：
+   * 1. 打开快手直播首页（沿用 ``.ks_profile`` 里的会话）；
+   * 2. 先用 ``websocketinfo`` 探测是否已经登录；
+   * 3. 已登录 → 直接导出凭据；未登录 → 点「登录」弹出二维码，等用户扫码；
+   * 4. 取到凭据后关浏览器——登录态只留在内存与 profile 里，不留常驻进程。
    */
   async waitForLogin() {
-    const session = new BrowserSession({
+    const session = this.sessionFactory({
       userDataDir: this.userDataDir,
       headless: this.headless,
     });
     this.session = session;
     await session.launch();
     try {
-      // 先注入已有 cookie 再开页面：这样页面首个请求就带着登录态
-      await this._injectCookie(session);
-      await this._openLoginPage(session);
-      const ok = await this._waitUntilLoggedIn(session);
-      if (!ok) throw new KuaishouLoginError("快手登录超时");
+      this._emit("正在打开快手直播首页，检查登录状态…");
+      try {
+        await session.open(LOGIN_PAGE_URL);
+      } catch (err) {
+        console.warn(`[ks-login] 打开快手直播首页失败：${err.message}`);
+      }
+
+      // **必须先取浏览器真实 UA**：websocketinfo 探测请求要与浏览器指纹一致，
+      // 否则服务端判成自动化流量，永远返回 result=2——即使 profile 已登录。
+      // 这一步必须在任何 _probeLogin 之前完成（exportCredentials 里的设置太晚）。
+      try {
+        const ua = await session.exportUserAgent();
+        if (ua) this.userAgent = ua;
+      } catch (err) {
+        console.debug(`[ks-login] 读取浏览器 UA 失败：${err.message}`);
+      }
+
+      // 探测登录态必须有 liveStreamId——它每次开播都会变，从房间页现取
+      for (let i = 0; i < 10 && !this.liveStreamId; i += 1) {
+        try {
+          await session.wait(700);
+        } catch {
+          break;
+        }
+        this.liveStreamId = await this._resolveLiveStreamId(session);
+      }
+
+      let loggedIn = false;
+      if (this.liveStreamId) {
+        const probe = await this._probeLogin(session);
+        if (probe.token) {
+          loggedIn = true;
+          // 记下真正通过校验的那份 cookie，导出时优先用它
+          if (probe.cookie) this.cookie = probe.cookie;
+          this._emit("检测到快手已登录，正在导出登录凭据…");
+        }
+      }
+
+      // 未登录才点「登录」弹二维码并等扫码；已登录直接走导出
+      if (!loggedIn) {
+        await this._openLoginPage(session, { skipOpen: true });
+        const ok = await this._waitUntilLoggedIn(session);
+        if (!ok) throw new KuaishouLoginError("快手登录超时");
+      }
+
       const creds = await this._exportWithRetry(session);
-      await this._collapseWindow();
       this.loggedIn = true;
       return creds;
     } catch (err) {
       await this.close();
       throw err;
+    } finally {
+      // 无论成功失败，浏览器都不留在后台
+      await this.close();
     }
   }
 
@@ -243,30 +309,57 @@ class KuaishouBrowserLogin {
     throw lastError || new KuaishouLoginError("导出快手凭据失败");
   }
 
-  /** 打开快手直播首页，并点出扫码框。 */
-  async _openLoginPage(session) {
-    this._emit(`正在打开快手直播首页：${LOGIN_PAGE_URL}`);
+  /**
+   * 点出扫码框。
+   *
+   * @param {object} session 浏览器会话
+   * @param {{skipOpen?: boolean}} [options] skipOpen 为真表示页面已经打开过，不要重复导航
+   */
+  async _openLoginPage(session, options = {}) {
+    if (!options.skipOpen) {
+      this._emit(`正在打开快手直播首页：${LOGIN_PAGE_URL}`);
+      try {
+        await session.open(LOGIN_PAGE_URL);
+      } catch (err) {
+        console.warn(`[ks-login] 打开快手直播首页失败：${err.message}`);
+      }
+    }
+    this._emit("当前未登录，正在弹出登录二维码，请扫码登录…");
+
+    // 把窗口恢复到前台，确保用户看得到二维码
     try {
-      await session.open(LOGIN_PAGE_URL);
+      await restoreWindow(session.page, this.userDataDir);
     } catch (err) {
-      console.warn(`[ks-login] 打开快手直播首页失败：${err.message}`);
+      console.debug(`[ks-login] 恢复浏览器窗口失败：${err.message}`);
     }
 
-    // 首页默认不显示扫码框，等页面渲染出来后点一下「登录」
-    for (let i = 0; i < 10; i += 1) {
+    // 首页默认不显示扫码框，等页面渲染出来后点一下「登录」。
+    // 点不到时继续重试并给出提示，不能静默 return 后空等扫码。
+    let clicked = false;
+    for (let i = 0; i < 15; i += 1) {
       try {
         await session.wait(700);
       } catch {
-        return;
+        break;
       }
       try {
         if (await session.evaluate(CLICK_LOGIN_SCRIPT)) {
-          console.debug("[ks-login] 已点击「登录」，应已弹出扫码框");
-          return;
+          clicked = true;
+          console.info("[ks-login] 已点击「登录」，请扫码");
+          this._emit("登录二维码已弹出，请在浏览器里扫码登录快手。");
+          break;
         }
-      } catch {
-        return;
+      } catch (err) {
+        console.debug(`[ks-login] 点击「登录」失败（第 ${i + 1} 次）：${err.message}`);
       }
+    }
+    if (!clicked) {
+      // 自动点不到也不能卡死：明确告诉用户手动点哪里，登录判据仍在后端探测
+      console.warn("[ks-login] 未能自动点出登录框，需要用户在浏览器里手动点击「登录」");
+      this._emit(
+        "未能自动弹出登录框，请在浏览器窗口右上角手动点击「登录」，" +
+          "出现二维码后扫码（扫码成功后程序会自动继续）。",
+      );
     }
   }
 

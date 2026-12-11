@@ -1,6 +1,6 @@
 {
   "name": "node-danmu",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "多平台直播弹幕聚合：Node.js 抓取（抖音/快手/视频号）+ 实时看板 + 管理后台",
   "main": "electron/main.js",
@@ -13,7 +13,9 @@
     "test:browser": "node test/browser-smoke.js",
     "build:web": "npm --prefix web run build",
     "build": "npm run build:web && electron-builder --win --x64",
-    "build:dir": "npm run build:web && electron-builder --win --x64 --dir"
+    "build:dir": "npm run build:web && electron-builder --win --x64 --dir",
+    "tauri:prepare": "node scripts/prepare-tauri.js",
+    "tauri:build": "npm run tauri:prepare && tauri build --target x86_64-pc-windows-gnu"
   },
   "dependencies": {
     "playwright": "1.48.0",
@@ -24,6 +26,7 @@
     "node": ">=18"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0"
   },
@@ -53,11 +56,15 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         },
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "icon": "build/icon.ico",

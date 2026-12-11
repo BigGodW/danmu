@@ -855,3 +855,32 @@ test("看板在线人数：房间停止后人数归零并广播", async () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+/* ------------------------------------------------------------------ */
+/* 快手凭据导入功能已移除                                              */
+/* ------------------------------------------------------------------ */
+
+test("管理页：已移除快手凭据导入入口与相关接口", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf8");
+  assert.ok(!/ksImportDir|ksImportBtn|ksImportStatus/.test(html), "管理页不应再有快手凭据导入控件");
+  assert.ok(!/import_kuaishou_credentials/.test(html), "管理页不应再调用凭据导入接口");
+  assert.ok(!/快手登录态/.test(html), "设置弹窗不应再有「快手登录态」区块");
+
+  const { createServer } = require("../src/server");
+  const config = Config.load(path.join(tmpDir(), "config.json"));
+  const roomStore = new RoomStore(path.join(tmpDir(), "rooms.json"));
+  const store = new EventStore(50);
+  const monitor = new Monitor({ config, roomStore, onEvent: (e) => store.push(e) });
+  const server = createServer({ store, monitor, config });
+  const address = await server.listen(0, "127.0.0.1");
+  try {
+    const res = await fetch(`http://127.0.0.1:${address.port}/api/kuaishou/import-credentials`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir: "E:\\直播弹幕项目\\node-danmu" }),
+    });
+    assert.strictEqual(res.status, 404, "凭据导入接口应已下线");
+  } finally {
+    await server.close();
+  }
+});

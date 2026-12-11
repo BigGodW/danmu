@@ -24,13 +24,17 @@
  * 3. 并行轮询 ``/wap/live/feed``，只取在线人数与拉取间隔；
  * 4. 把两类消息统一翻译成 LiveEvent。
  *
+ * **登录态只从浏览器现取**：每次启动房间都会拉起 Chromium（沿用
+ * ``.ks_profile`` 里的登录态，通常无需重新扫码），从会话导出 cookie / kww，
+ * 只保存在本实例的 ``liveCredentials`` 里；不再读 config.json / ks_creds.json，
+ * 也不把凭据或 websocket token 写回文件。
+ *
  * **group 号陷阱**：服务端下发的 websocket 地址形如
  * ``wss://livejs-ws.kuaishou.cn/group4``，group 号**随房间变化**且与
  * ``liveStreamId`` 绑定。用错 group 会「握手成功、心跳正常、一条弹幕都不推」。
  * 所以本模块只使用服务端当次下发的地址，并在超时收不到推送时主动重连。
  */
 
-const fs = require("fs");
 const path = require("path");
 const WebSocket = require("ws");
 
@@ -201,9 +205,19 @@ class KuaishouFetcher {
 
     this.ws = null;
     this.wsTask = null;
-    // WebSocket 通道可用性：cookie 与 kww 缺一不可（判据见 _hasWsCredentials）
-    this.wsEnabled = this._hasWsCredentials();
+    /**
+     * 本次运行期间的快手登录态——**只在内存里，绝不落盘**。
+     *
+     * 每次启动房间都会拉起浏览器（沿用 ``.ks_profile`` 里的登录态），
+     * 从浏览器会话现取 cookie / kww；不再读 config.json 或 ks_creds.json，
+     * 也不把取到的凭据写回去。
+     */
+    this.liveCredentials = { cookie: "", kww: "", user_agent: "" };
+    /** WebSocket 通道可用性：登录后由 _setCredentials() 置位。 */
+    this.wsEnabled = false;
     this.tokenCache = null;
+    /** websocket token 也只在内存里缓存，不再写进 config.json。 */
+    this.cachedWsInfo = null;
     /** WebSocket 通道取 token 失败时置位，由主流程执行凭据刷新。 */
     this.refreshRequested = false;
     /** 上次取 token 失败的原因，用于给用户不同的指引。 */
@@ -270,57 +284,26 @@ class KuaishouFetcher {
   /**
    * 是否已有可用于 WebSocket 通道的凭据（Cookie 与 kww 缺一不可）。
    *
+   * 只看本次运行从浏览器现取的凭据：配置与凭据文件里的旧值一概忽略。
    * cookie 与 kww 都要有——只有 cookie 没有 kww 时服务端会判成异常流量。
-   * 两处都要查：配置（``config.json``）与凭据文件（``ks_creds.json``）。
-   *
-   * 凭据文件这一路很关键：**打包版的数据目录和源码目录是分开的**，
-   * 扫码登录成功后凭据先落在凭据文件里，配置可能还没同步。
    */
   _hasWsCredentials() {
-    const creds = this._readCredentials();
-    const cookie = String(creds.cookie || "").trim();
-    const kww = String(creds.kww || "").trim();
-    return Boolean(cookie && kww);
+    const { cookie, kww } = this.liveCredentials;
+    return Boolean(String(cookie || "").trim() && String(kww || "").trim());
   }
 
   /**
-   * 读取当前可用的凭据。
+   * 采纳一份浏览器导出的凭据：只写内存，不写 config.json / ks_creds.json。
    *
-   * 配置里的优先（用户在管理页手工填的更可信），
-   * 配置里缺的部分用凭据文件补上。
-   *
-   * @returns {{cookie: string, kww: string}}
+   * cookie 变化时清掉 tokenCache——旧 token 绑定的是旧会话，不能继续用。
    */
-  _readCredentials() {
-    let cookie = String(this.config.cookie || "").trim();
-    let kww = String(this.config.kww || "").trim();
-
-    const credsFile = this.config.creds_file;
-    if (!credsFile || !fs.existsSync(credsFile)) return { cookie, kww };
-    try {
-      const data = JSON.parse(fs.readFileSync(credsFile, "utf-8"));
-      if (!cookie) cookie = String((data && data.cookie) || "").trim();
-      if (!kww) kww = String((data && data.kww) || "").trim();
-    } catch (err) {
-      console.debug(`[kuaishou] 凭据文件读取失败: ${err.message}`);
-    }
-    return { cookie, kww };
-  }
-
-  /** 取一份已有的登录态 cookie（优先配置，其次凭据文件）。 */
-  _existingCookie() {
-    const cookie = String(this.config.cookie || "").trim();
-    if (cookie) return cookie;
-
-    const credsFile = this.config.creds_file;
-    if (!credsFile || !fs.existsSync(credsFile)) return "";
-    try {
-      const data = JSON.parse(fs.readFileSync(credsFile, "utf-8"));
-      return String((data && data.cookie) || "").trim();
-    } catch (err) {
-      console.debug(`[kuaishou] 凭据文件读取失败: ${err.message}`);
-      return "";
-    }
+  _setCredentials(creds) {
+    const cookie = String((creds && creds.cookie) || "").trim();
+    const kww = String((creds && creds.kww) || "").trim();
+    const userAgent = String((creds && creds.user_agent) || "").trim();
+    if (cookie && cookie !== this.liveCredentials.cookie) this.tokenCache = null;
+    this.liveCredentials = { cookie, kww, user_agent: userAgent };
+    this.wsEnabled = this._hasWsCredentials();
   }
 
   /** 打开浏览器让用户扫码登录，成功后写入凭据。 */
@@ -343,7 +326,9 @@ class KuaishouFetcher {
       timeout: this.loginTimeout,
       backgroundMode: this.browserBackgroundMode,
       liveStreamId: this.liveStreamId,
-      cookie: this._existingCookie(),
+      // 不注入旧 cookie：登录态完全由 .ks_profile 里的浏览器会话提供。
+      // 旧 cookie 轮换后可能是失效组合，注入反而干扰探测。
+      cookie: "",
       onStatus: (msg) => this.emit(EventKind.STATUS, { content: msg }),
       shouldStop: () => this.signal.stopped,
     });
@@ -364,21 +349,14 @@ class KuaishouFetcher {
       return false;
     }
 
-    // 写入内存中的配置，WebSocket 通道立即可用
-    this.config.cookie = creds.cookie || "";
-    if (creds.kww) this.config.kww = creds.kww;
-    if (creds.user_agent) this.config.room_user_agent = creds.user_agent;
-    this.wsEnabled = true;
-    // 凭据变了，旧的 token 绑定的是旧会话，必须丢弃
-    this.tokenCache = null;
+    // 只写内存：不再往 config.json / ks_creds.json 落盘
+    this._setCredentials(creds);
+    // 登录模块取到凭据后已关闭浏览器，没有常驻会话可刷新
+    this.login = null;
 
-    // 落盘：供下次启动直接复用
-    login.saveCredentials(creds, {
-      configPath: this.config.config_path,
-      credsFile: this.config.creds_file,
+    this.emit(EventKind.STATUS, {
+      content: "已从浏览器获取快手登录凭据（浏览器已关闭），正在建立 WebSocket 通道…",
     });
-
-    this.emit(EventKind.STATUS, { content: "已获取快手登录凭据，正在建立 WebSocket 通道…" });
     // 登录后才拿到完整 cookie，用它重新拉一次礼物名表
     await this._loadGiftNames();
     return true;
@@ -403,10 +381,11 @@ class KuaishouFetcher {
     if (this.liveStreamId) return this.liveStreamId;
 
     const headers = {
-      "User-Agent": this.config.room_user_agent || DESKTOP_USER_AGENT,
+      "User-Agent":
+        this.liveCredentials.user_agent || this.config.room_user_agent || DESKTOP_USER_AGENT,
       Referer: ROOM_URL.replace("{room}", this.room),
     };
-    const cookie = this.config.cookie;
+    const cookie = this.liveCredentials.cookie;
     if (cookie) headers.Cookie = cookie;
 
     const resp = await fetch(ROOM_URL.replace("{room}", this.room), {
@@ -462,20 +441,20 @@ class KuaishouFetcher {
     await this._loadGiftNames();
 
     try {
-      // 凭据不足时走浏览器扫码登录
-      if (!this._hasWsCredentials()) {
-        const ok = await this._browserLogin();
-        if (!ok) {
-          this.emit(EventKind.SYSTEM, {
-            content:
-              "未能获取快手登录态，无法抓取弹幕。快手的评论 / 礼物 / 点赞全部通过 " +
-              "WebSocket 通道下发，而该通道必须登录（匿名会被服务端拒绝）。" +
-              "请在管理页重新登录快手后重试。",
-          });
-          // 没有 WS 通道就没有弹幕，feed 轮询没有意义——直接结束，
-          // 免得看起来像在正常抓取却一条数据都没有
-          return;
-        }
+      // 每次启动都从浏览器现取登录态（沿用 .ks_profile，通常无需重新扫码）。
+      // 不再读 config.json / ks_creds.json 里的旧凭据——它们可能已失效，
+      // 也可能触发服务端风控。
+      const ok = await this._browserLogin();
+      if (!ok) {
+        this.emit(EventKind.SYSTEM, {
+          content:
+            "未能从浏览器获取快手登录态，无法抓取弹幕。快手的评论 / 礼物 / 点赞全部通过 " +
+            "WebSocket 通道下发，而该通道必须登录（匿名会被服务端拒绝）。" +
+            "请在弹出的浏览器里完成登录，或确认 kuaishou.browser_login 已开启。",
+        });
+        // 没有 WS 通道就没有弹幕，feed 轮询没有意义——直接结束，
+        // 免得看起来像在正常抓取却一条数据都没有
+        return;
       }
 
       if (this.wsEnabled) {
@@ -544,7 +523,8 @@ class KuaishouFetcher {
   /**
    * 轮询 feed 接口，输出评论与人数统计。
    *
-   * 顺带定期刷新浏览器里的凭据——``kww`` 有时效，过期后 WebSocket 通道就断了。
+   * 顺带尝试刷新凭据（仅在仍有常驻浏览器会话时）；取到凭据就关浏览器后，
+   * 这里通常跳过，凭据失效改由重新登录路径处理。
    */
   async _feedLoop(liveStreamId) {
     let lastRefresh = Date.now();
@@ -578,7 +558,11 @@ class KuaishouFetcher {
   }
 
   /**
-   * 到点就重新导出凭据，返回下次刷新的时间戳。
+   * 有常驻浏览器会话时到点重新导出凭据，返回下次刷新的时间戳。
+   *
+   * 现在取到凭据就关浏览器，``this.login`` 通常为空，这里直接跳过；
+   * ``kww`` 过期导致 WebSocket 被拒时，由 {@link _doRelogin} 重新拉浏览器
+   * 走一遍「判断登录态 → 取凭据 → 关浏览器」。
    *
    * ``force`` 为真时忽略间隔立即刷新——但仍受最小间隔保护，
    * 连续失败时不能把探测频率拉满。
@@ -602,18 +586,9 @@ class KuaishouFetcher {
     }
     if (!creds) return now;
 
-    // 只在拿到**已验证**的凭据后才覆盖配置
-    const newCookie = creds.cookie || "";
-    if (newCookie) {
-      const oldCookie = String(this.config.cookie || "");
-      this.config.cookie = newCookie;
-      if (newCookie !== oldCookie) this.tokenCache = null;
-    }
-    if (creds.kww) this.config.kww = creds.kww;
-    if (this.config.creds_file) {
-      this.login.saveCredentials(creds, { credsFile: this.config.creds_file });
-    }
-    console.debug("[kuaishou] 已刷新快手凭据");
+    // 只在拿到**已验证**的凭据后才覆盖内存登录态
+    this._setCredentials(creds);
+    console.debug("[kuaishou] 已刷新快手凭据（仅内存）");
     return now;
   }
 
@@ -669,7 +644,7 @@ class KuaishouFetcher {
       Accept: "application/json, text/plain, */*",
       Referer: "https://livev.m.chenzhongtech.com/",
     };
-    const cookie = this.config.cookie;
+    const cookie = this.liveCredentials.cookie;
     if (cookie && String(cookie).trim()) headers.Cookie = String(cookie).trim();
 
     let lastError = null;
@@ -813,11 +788,12 @@ class KuaishouFetcher {
   /** 加载礼物 id -> 名称映射，失败不影响抓取。 */
   async _loadGiftNames() {
     const headers = {
-      "User-Agent": this.config.room_user_agent || DESKTOP_USER_AGENT,
+      "User-Agent":
+        this.liveCredentials.user_agent || this.config.room_user_agent || DESKTOP_USER_AGENT,
       Referer: ROOM_URL.replace("{room}", this.room),
       Accept: "application/json, text/plain, */*",
     };
-    const cookie = this.config.cookie;
+    const cookie = this.liveCredentials.cookie;
     if (cookie) headers.Cookie = cookie;
     try {
       const resp = await fetch(GIFTS_URL, { headers, signal: AbortSignal.timeout(20000) });
@@ -840,45 +816,32 @@ class KuaishouFetcher {
   /* WebSocket 通道（礼物 / 点赞）                                       */
   /* ------------------------------------------------------------------ */
 
-  /** 读取 ``kww`` 风控签名头（配置项 → kww 文件）。 */
+  /** 读取 ``kww`` 风控签名头（本次从浏览器现取的内存凭据）。 */
   _readKww() {
-    const kww = this.config.kww;
-    if (kww) return String(kww).trim();
-
-    const kwwFile = this.config.kww_file;
-    if (kwwFile && fs.existsSync(kwwFile)) {
-      try {
-        return fs.readFileSync(kwwFile, "utf-8").trim();
-      } catch (err) {
-        console.warn(`[kuaishou] 读取 kww 文件失败: ${err.message}`);
-      }
-    }
-    return "";
+    return String(this.liveCredentials.kww || "").trim();
   }
 
   /**
    * 取 websocket 地址与 token。
    *
-   * 顺序：凭据文件热重载 → 请求 ``websocketinfo`` 接口 → 失败时回退到
-   * 配置里缓存的 ``ws_token`` / ``ws_url``。
+   * 顺序：请求 ``websocketinfo`` 接口 → 失败时回退到本次运行缓存的
+   * ``ws_token`` / ``ws_url``（同样只在内存里）。
    */
   async _getWsInfo() {
-    // 凭据文件里可能有刚更新的 cookie / kww
-    this._reloadCredentials();
-
     if (this.tokenCache) return this.tokenCache;
 
-    const cachedUrl = this.config.ws_url;
-    const cachedToken = this.config.ws_token;
+    const cachedUrl = this.cachedWsInfo && this.cachedWsInfo.url;
+    const cachedToken = this.cachedWsInfo && this.cachedWsInfo.token;
     const forceRefresh = Boolean(this.config.refresh_token);
 
     const headers = {
-      "User-Agent": this.config.room_user_agent || DESKTOP_USER_AGENT,
+      "User-Agent":
+        this.liveCredentials.user_agent || this.config.room_user_agent || DESKTOP_USER_AGENT,
       Referer: ROOM_URL.replace("{room}", this.room),
       Accept: "application/json, text/plain, */*",
       Origin: "https://live.kuaishou.com",
     };
-    const cookie = this.config.cookie;
+    const cookie = this.liveCredentials.cookie;
     if (cookie) headers.Cookie = cookie;
     const kww = this._readKww();
     if (kww) headers.kww = kww;
@@ -926,14 +889,10 @@ class KuaishouFetcher {
       console.info("[kuaishou] 本次响应未带 websocket 地址，使用默认地址");
     }
     this.tokenCache = { url: urls[0], token };
-    // 让内存里的缓存也保持最新，作为下次取 token 失败时的兜底
-    this.config.ws_url = urls[0];
-    this.config.ws_token = token;
+    // 本次运行内缓存，作为下次取 token 失败时的兜底；同样不落盘。
     // 记下这份凭据绑定的是哪个流——group 号与 token 都跟 liveStreamId 走，
-    // 换房间时必须重新取，不能沿用上一个房间的缓存
-    this.config.ws_live_stream_id = this.liveStreamId;
-    // 落盘，让程序重启后仍能用这份凭据兜底
-    this._persistWsCredentials();
+    // 换房间时必须重新取，不能沿用上一个房间的缓存。
+    this.cachedWsInfo = { url: urls[0], token, liveStreamId: this.liveStreamId };
     // 拿到了 token，说明会话恢复正常——清掉失败状态
     this._wsFailureReason = "";
     this._wsFailureKind = "";
@@ -942,28 +901,7 @@ class KuaishouFetcher {
   }
 
   /**
-   * 把 WebSocket 凭据写回配置文件。
-   *
-   * 连带记录 ``ws_live_stream_id``——没有它就无法判断缓存属于哪个流，
-   * 重启后的兜底就可能用错 group 号。
-   */
-  _persistWsCredentials() {
-    const configPath = this.config.config_path;
-    if (!configPath || !fs.existsSync(configPath)) return;
-    try {
-      const data = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-      if (!data.kuaishou || typeof data.kuaishou !== "object") return;
-      data.kuaishou.ws_url = this.config.ws_url;
-      data.kuaishou.ws_token = this.config.ws_token;
-      data.kuaishou.ws_live_stream_id = this.config.ws_live_stream_id;
-      fs.writeFileSync(configPath, `${JSON.stringify(data, null, 2)}\n`, "utf-8");
-    } catch (err) {
-      console.debug(`[kuaishou] 写入 websocket 凭据失败: ${err.message}`);
-    }
-  }
-
-  /**
-   * 实时取 token 失败时，回退到配置里缓存的 token。
+   * 实时取 token 失败时，回退到本次运行缓存的 token。
    *
    * **必须校验缓存绑定的 liveStreamId**——group 号（``group4`` / ``group10`` /
    * ``group11`` …）和 token 都是按流下发的，用错流的缓存会「连得上但一条弹幕都
@@ -971,14 +909,14 @@ class KuaishouFetcher {
    */
   _fallbackWsInfo(cachedUrl, cachedToken, forceRefresh) {
     if (forceRefresh || !(cachedUrl && cachedToken)) return null;
-    // 缓存不是当前流的（或者是旧配置、没记录属于哪个流），不能用
-    if (!this.liveStreamId || this.config.ws_live_stream_id !== this.liveStreamId) {
+    // 缓存不是当前流的（或者本次运行还没取过），不能用
+    if (!this.liveStreamId || !this.cachedWsInfo || this.cachedWsInfo.liveStreamId !== this.liveStreamId) {
       console.info(
-        "[kuaishou] 缓存的 websocket 凭据不属于当前流，不回退（group 号与 token 都按流下发）",
+        "[kuaishou] 没有本次运行缓存的当前流 websocket 凭据，不回退（group 号与 token 都按流下发）",
       );
       return null;
     }
-    console.info("[kuaishou] 回退使用配置中缓存的 websocket token");
+    console.info("[kuaishou] 回退使用本次运行缓存的 websocket token");
     this.tokenCache = { url: cachedUrl, token: cachedToken };
     return this.tokenCache;
   }
@@ -1016,9 +954,8 @@ class KuaishouFetcher {
       const closed = await this._connectWebsocketOnce(info);
       if (this.signal.stopped) break;
 
-      // 连接断开后丢弃缓存的 token，重新获取（顺带刷新 cookie/kww）
+      // 连接断开后丢弃缓存的 token，重新获取（凭据仍只在内存里）
       this.tokenCache = null;
-      this._reloadCredentials();
       const delay = Math.min(30, 2 ** Math.min(attempt, 5));
       console.info(`[kuaishou] ${delay} 秒后重连 WebSocket`);
       await sleep(delay * 1000, this.signal);
@@ -1098,9 +1035,9 @@ class KuaishouFetcher {
       // 不允许自动开浏览器时，至少把手动路径说清楚
       this.emit(EventKind.SYSTEM, {
         content:
-          "未启用自动登录（kuaishou.browser_login=false）。" +
-          "请手动登录快手后，把 cookie 与 kww 更新到 config.json 的 kuaishou 节，" +
-          "程序会自动热重载并恢复 WebSocket 通道。",
+          "未启用浏览器登录（kuaishou.browser_login=false）。" +
+          "现在的登录态只从浏览器会话现取、不写配置文件，请把 browser_login 设为 true " +
+          "后重启房间，程序会拉起浏览器（沿用 .ks_profile 的登录态）恢复 WebSocket 通道。",
       });
       return Promise.resolve(false);
     }
@@ -1127,9 +1064,7 @@ class KuaishouFetcher {
       console.info("[kuaishou] 复用已有浏览器会话刷新快手凭据");
       const creds = await this.login.refreshCredentials();
       if (creds && creds.cookie) {
-        this.config.cookie = creds.cookie;
-        if (creds.kww) this.config.kww = creds.kww;
-        this.tokenCache = null;
+        this._setCredentials(creds);
         console.info("[kuaishou] 已刷新快手凭据，重试获取 websocket token");
         return true;
       }
@@ -1160,7 +1095,7 @@ class KuaishouFetcher {
       let socket = null;
       try {
         socket = new WebSocket(info.url, {
-          headers: { Cookie: this.config.cookie || "", Origin: "https://live.kuaishou.com" },
+          headers: { Cookie: this.liveCredentials.cookie || "", Origin: "https://live.kuaishou.com" },
         });
       } catch (err) {
         console.warn(`[kuaishou] WebSocket 连接失败: ${err.message}`);
@@ -1267,38 +1202,6 @@ class KuaishouFetcher {
       }, WS_PUSH_TIMEOUT);
       if (pushWatchdog.unref) pushWatchdog.unref();
     });
-  }
-
-  /** 从凭据文件热重载 cookie / kww（重新登录后无需重启程序）。 */
-  _reloadCredentials() {
-    const credsFile = this.config.creds_file;
-    if (!credsFile || !fs.existsSync(credsFile)) return;
-    let data = null;
-    try {
-      data = JSON.parse(fs.readFileSync(credsFile, "utf-8"));
-    } catch (err) {
-      console.debug(`[kuaishou] 凭据文件读取失败: ${err.message}`);
-      return;
-    }
-    if (!data) return;
-
-    const cookie = data.cookie;
-    const kww = data.kww;
-    let changed = false;
-    if (cookie && cookie !== this.config.cookie) {
-      this.config.cookie = cookie;
-      console.info("[kuaishou] 已热重载 cookie");
-      changed = true;
-    }
-    if (kww && kww !== this.config.kww) {
-      this.config.kww = kww;
-      console.info("[kuaishou] 已热重载 kww");
-      changed = true;
-    }
-    if (changed) {
-      // 凭据变了，旧 token 绑定的是旧会话，必须重新换取
-      this.tokenCache = null;
-    }
   }
 
   /** 解析 websocket 推送帧。 */

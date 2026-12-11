@@ -108,6 +108,74 @@ async function main() {
     await chatChip.click();
     console.log("[smoke] ✓ 类型过滤胶囊可用");
 
+    /* ---------- 4b. 新消息自动滚动到底部 ---------- */
+    // 一次性灌 60 条，事件区必然溢出，验证最后一条始终在可视区底部
+    for (let i = 0; i < 60; i += 1) {
+      await fetch(`${base}/api/events`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform: "douyin",
+          room: "123456789",
+          kind: "chat",
+          nickname: "滚动测试",
+          content: `滚动测试消息 ${i}`,
+        }),
+      });
+    }
+    await page.waitForFunction(
+      () => document.querySelectorAll("#events .event").length >= 60,
+      { timeout: 8000 },
+    );
+    // 等待一帧，让最后一次滚动生效
+    await page.waitForTimeout(300);
+    const atBottom = await page.evaluate(() => {
+      const el = document.getElementById("events");
+      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      return { gap, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+    });
+    assert.ok(
+      atBottom.gap <= 48,
+      `新消息到达后应自动滚动到底部，实际距底部 ${atBottom.gap}px`,
+    );
+    // 最后一条就是最新一条
+    const lastBody = await page.textContent("#events .event:last-child .body");
+    assert.ok(lastBody.includes("滚动测试消息 59"), `最后一条应为最新消息，实际：${lastBody}`);
+    console.log(`[smoke] ✓ 新消息自动滚动到底部（距底部 ${atBottom.gap}px）`);
+
+    /* ---------- 4c. 手动上翻后不再自动跟随 ---------- */
+    await page.evaluate(() => {
+      document.getElementById("events").scrollTop = 0;
+    });
+    await page.waitForTimeout(200);
+    for (let i = 0; i < 3; i += 1) {
+      await fetch(`${base}/api/events`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform: "douyin",
+          room: "123456789",
+          kind: "chat",
+          nickname: "滚动测试",
+          content: `上翻测试消息 ${i}`,
+        }),
+      });
+    }
+    await page.waitForFunction(
+      () => document.querySelectorAll("#events .event").length >= 63,
+      { timeout: 8000 },
+    );
+    await page.waitForTimeout(300);
+    const afterManual = await page.evaluate(() => {
+      const el = document.getElementById("events");
+      return { gap: el.scrollHeight - el.scrollTop - el.clientHeight };
+    });
+    assert.ok(
+      afterManual.gap > 48,
+      `用户已上翻时不应被强行拉到底部，实际距底部 ${afterManual.gap}px`,
+    );
+    console.log("[smoke] ✓ 手动上翻后停止自动跟随");
+
     /* ---------- 5. 双击编辑房间 ---------- */
     await page.dblclick("#roomList .room");
     await page.waitForSelector("#roomModal.open", { timeout: 5000 });
@@ -159,6 +227,58 @@ async function main() {
     assert.ok(appHtml.length > 50, "看板应渲染出内容");
     assert.ok(dashErrors.length === 0, `看板不应有脚本错误：${dashErrors.join("; ")}`);
     console.log("[smoke] ✓ Vue 聚合看板加载成功");
+
+    /* ---------- 8b. 看板不展示系统 / 状态 / 统计类提示 ---------- */
+    // 灌入各类事件：只有 chat / gift 应该出现在看板里
+    const kindsToPost = [
+      { kind: "chat", nickname: "看板用户", content: "看板聊天消息" },
+      { kind: "gift", nickname: "看板用户", content: "送出了 小心心 x1", gift_name: "小心心", gift_count: 1 },
+      { kind: "system", content: "正在启动浏览器，打开视频号直播后台：https://example.com" },
+      { kind: "status", content: "已连接直播间，liveStreamId=y5XDUdVQ_cM" },
+      { kind: "stats", content: "点赞总数: 59（+6）" },
+    ];
+    for (const item of kindsToPost) {
+      await fetch(`${base}/api/events`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ platform: "douyin", room: "123456789", ...item }),
+      });
+    }
+    await dash.waitForFunction(
+      () => document.querySelectorAll(".feed .card").length >= 2,
+      { timeout: 8000 },
+    );
+    await dash.waitForTimeout(300);
+    const dashBodies = await dash.$$eval(".feed .card .body", (els) =>
+      els.map((el) => el.textContent || ""),
+    );
+    assert.ok(
+      dashBodies.some((t) => t.includes("看板聊天消息")),
+      `看板应显示聊天消息，实际：${JSON.stringify(dashBodies)}`,
+    );
+    assert.ok(
+      dashBodies.some((t) => t.includes("小心心")),
+      `看板应显示礼物消息，实际：${JSON.stringify(dashBodies)}`,
+    );
+    for (const forbidden of ["正在启动浏览器", "已连接直播间", "点赞总数"]) {
+      assert.ok(
+        !dashBodies.some((t) => t.includes(forbidden)),
+        `看板不应显示系统类消息「${forbidden}」，实际：${JSON.stringify(dashBodies)}`,
+      );
+    }
+    // 设置抽屉里也不该再出现「系统 / 状态 / 统计」这三个失效的过滤芯片
+    await dash.click(".topbar .icon-btn");
+    await dash.waitForSelector(".drawer", { timeout: 5000 });
+    const chipLabels = await dash.$$eval(".drawer .kind-chip span", (els) =>
+      els.map((el) => (el.textContent || "").trim()),
+    );
+    for (const gone of ["系统", "状态", "统计"]) {
+      assert.ok(
+        !chipLabels.includes(gone),
+        `设置抽屉不应出现「${gone}」过滤芯片，实际：${JSON.stringify(chipLabels)}`,
+      );
+    }
+    console.log(`[smoke] ✓ 看板已过滤系统 / 状态 / 统计消息（可见类型：${chipLabels.join("、")}）`);
     await dash.close();
 
     /* ---------- 9. 页面无脚本错误 ---------- */

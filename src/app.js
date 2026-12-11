@@ -76,7 +76,10 @@ function readHistoryLimit() {
 }
 
 /**
- * 迁移快手登录凭据。
+ * 迁移快手登录凭据（历史工具函数，**启动时已不再调用**）。
+ *
+ * 快手的登录态已改为每次启动从浏览器现取、只在内存里保存，
+ * 不再从文件或其它目录导入。保留本函数仅为兼容既有测试与工具脚本。
  *
  * **背景**：打包版与源码版的数据目录是分开的——
  *
@@ -207,7 +210,9 @@ async function startApp(options = {}) {
     }
   }
 
-  migrateKuaishouCredentials({ config, dataDir, baseDir: BASE_DIR, quiet });
+  // 不再从源码目录 / 旧数据目录导入 cookie/kww：
+  // 快手的登录态现在每次启动都由浏览器现取，只存在抓取器内存里。
+  // migrateKuaishouCredentials() 保留为历史工具函数，但启动时不再调用。
 
   const roomStore = new RoomStore(roomsFile);
   const store = new EventStore(readHistoryLimit());

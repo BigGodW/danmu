@@ -6,7 +6,8 @@ import { useAutoScroll } from './useAutoScroll'
 import {
   PLATFORM_ORDER,
   platformInfo,
-  KIND_LABELS,
+  VISIBLE_KIND_ORDER,
+  kindLabel,
   kindIcon,
   formatBody,
   nickColor,
@@ -291,9 +292,9 @@ const statusText = computed(() => {
           <section class="group">
             <h3>弹幕过滤</h3>
             <div class="kind-grid">
-              <label v-for="(label, kind) in KIND_LABELS" :key="kind" class="kind-chip">
+              <label v-for="kind in VISIBLE_KIND_ORDER" :key="kind" class="kind-chip">
                 <input type="checkbox" v-model="settings.kinds[kind]" />
-                <span>{{ label }}</span>
+                <span>{{ kindLabel(kind) }}</span>
               </label>
             </div>
           </section>
@@ -315,10 +316,6 @@ const statusText = computed(() => {
             <label class="row mt">
               <input type="checkbox" v-model="settings.onlyEmoji" />
               <span>只看带表情的消息</span>
-            </label>
-            <label class="row">
-              <input type="checkbox" v-model="settings.showViewerCount" />
-              <span>显示人数播报（在标签上已显示实时在线人数）</span>
             </label>
           </section>
 

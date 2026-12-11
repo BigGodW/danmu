@@ -28,6 +28,21 @@ export const KIND_LABELS = {
 
 export const KIND_ORDER = ['chat', 'gift', 'like', 'member', 'follow', 'levelup', 'stats', 'status', 'system', 'error']
 
+/**
+ * 看板不展示的「平台内部播报」类型。
+ *
+ * 这几类事件是抓取程序与平台协议产生的状态回执，不是真正的直播间互动内容：
+ * - system：登录 / 扫码 / 风控 / 协议解码等提示；
+ * - status：连接建立、开播状态等状态回执；
+ * - stats：点赞总数、累计打赏、人数播报等统计回执。
+ *
+ * 它们只在控制台和管理页有意义（便于排查问题），在看板上会淹没真实弹幕。
+ */
+export const HIDDEN_KINDS = ['system', 'status', 'stats']
+
+/** 看板上可展示 / 可筛选的事件类型（KIND_ORDER 去掉 HIDDEN_KINDS）。 */
+export const VISIBLE_KIND_ORDER = KIND_ORDER.filter((k) => !HIDDEN_KINDS.includes(k))
+
 export function kindLabel (kind) {
   return KIND_LABELS[kind] || kind
 }

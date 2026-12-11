@@ -33,6 +33,28 @@ const CHROMIUM_ARGS = [
 ];
 
 /**
+ * 启动**系统浏览器**（Edge / Chrome）时额外加的参数。
+ *
+ * **为什么必须加**：系统浏览器默认是「单实例」运行的——已在运行时，
+ * 再启动一个带不同 ``--user-data-dir`` 的实例时，它不会创建新实例，
+ * 而是**把请求转交给已有实例**然后自己立刻退出。后果是：
+ *
+ * - 指定的 profile 目录压根没被用上（登录态在那个目录里，等于没用）；
+ * - Playwright 连上的其实是用户日常使用那个浏览器，登录态不对；
+ * - 进程转瞬即逝，后续按 ``--user-data-dir`` 找窗口也找不到。
+ *
+ * 表现为「打包版怎么都拿不到登录凭据，源码版却正常」——
+ * 因为源码环境里有 Playwright 自带的 Chromium（进程名 ``chrome.exe``），
+ * 不存在单实例转交；而打包版回退到系统 Edge 时才踩到。
+ *
+ * ``--user-data-dir`` 让每个实例绑定自己的 profile 目录。
+ */
+const SYSTEM_BROWSER_ARGS = [
+  "--no-first-run",
+  "--no-default-browser-check",
+];
+
+/**
  * 把 Playwright 的启动异常精简成一句可行动的原因。
  *
  * Playwright 抛出的 message 里塞了整段浏览器启动日志（几十行），
@@ -125,7 +147,11 @@ function buildLaunchOptions(headless, viewport, channel) {
     args: [...CHROMIUM_ARGS],
   };
   const picked = channel || resolveBrowserChannels()[0];
-  if (picked) options.channel = picked;
+  if (picked) {
+    options.channel = picked;
+    // 系统浏览器要额外的隔离参数，否则会被已有实例「转交」掉
+    options.args.push(...SYSTEM_BROWSER_ARGS);
+  }
   return options;
 }
 
@@ -278,7 +304,7 @@ class BrowserSession {
     if (!parts.length) {
       // 兜底：至少把 JS 可见的 Cookie 拿回来
       try {
-        const raw = (await this.page.evaluate("() => document.cookie")) || "";
+        const raw = (await this.page.evaluate(() => document.cookie)) || "";
         return String(raw).trim();
       } catch {
         return "";
@@ -294,17 +320,20 @@ class BrowserSession {
    * 通道的必需请求头，且**时效较短**，过期需重新登录。
    */
   async exportKww() {
-    const script = `() => {
-      try {
-        const sec = window.kwpsec;
-        if (!sec || typeof sec.getData !== 'function') return '';
-        return sec.getData() || '';
-      } catch (e) {
-        return '';
-      }
-    }`;
+    // 必须传函数：实测 page.evaluate('() => {...}') 这种字符串形式
+    // 在本项目环境下返回 undefined，导致 kww 永远为空、websocketinfo 恒 result=2。
     try {
-      return (await this.page.evaluate(script)) || "";
+      return (
+        (await this.page.evaluate(() => {
+          try {
+            const sec = window.kwpsec;
+            if (!sec || typeof sec.getData !== "function") return "";
+            return sec.getData() || "";
+          } catch (e) {
+            return "";
+          }
+        })) || ""
+      );
     } catch (err) {
       console.debug(`[browser] 读取 kww 失败：${err.message}`);
       return "";
@@ -314,7 +343,7 @@ class BrowserSession {
   /** 导出浏览器的 User-Agent。 */
   async exportUserAgent() {
     try {
-      return (await this.page.evaluate("() => navigator.userAgent")) || "";
+      return (await this.page.evaluate(() => navigator.userAgent)) || "";
     } catch {
       return "";
     }

@@ -1,0 +1,1194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>直播弹幕监控器</title>
+<style>
+  :root {
+    /* 浅色主题（默认） */
+    --bg: #eef1f8;
+    --bg-2: #f7f9fd;
+    --surface: #ffffff;
+    --surface-2: #f8fafc;
+    --primary: #4f46e5;
+    --primary-2: #6366f1;
+    --primary-soft: #eef2ff;
+    --text: #1e293b;
+    --text-2: #475569;
+    --muted: #94a3b8;
+    --border: #e8ecf4;
+    --shadow: 0 1px 3px rgba(15,23,42,.06), 0 8px 24px rgba(15,23,42,.04);
+    --shadow-sm: 0 1px 2px rgba(15,23,42,.05);
+    --track: #eef1f6;
+    --running: #10b981;
+    --running-soft: #d1fae5;
+
+    /* 事件类型色 */
+    --chat: #64748b;
+    --gift: #f59e0b;
+    --like: #ec4899;
+    --member: #3b82f6;
+    --follow: #10b981;
+    --levelup: #8b5cf6;
+    --stats: #94a3b8;
+    --status: #06b6d4;
+    --system: #64748b;
+    --error: #ef4444;
+  }
+  body.dark {
+    --bg: #0d1117;
+    --bg-2: #111827;
+    --surface: #1a2230;
+    --surface-2: #212b3a;
+    --primary: #818cf8;
+    --primary-2: #a5b4fc;
+    --primary-soft: #1e2740;
+    --text: #e2e8f0;
+    --text-2: #cbd5e1;
+    --muted: #64748b;
+    --border: #293548;
+    --shadow: 0 1px 3px rgba(0,0,0,.3), 0 8px 24px rgba(0,0,0,.18);
+    --shadow-sm: 0 1px 2px rgba(0,0,0,.25);
+    --track: #1a2230;
+    --running: #34d399;
+    --running-soft: #064e3b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+    background: linear-gradient(135deg, var(--bg) 0%, var(--bg-2) 100%);
+    color: var(--text); font-size: 13px; line-height: 1.5;
+    display: flex; flex-direction: column; overflow: hidden;
+    transition: background .25s, color .25s;
+  }
+  button, input, select { font-family: inherit; font-size: 13px; color: var(--text); }
+  button { cursor: pointer; }
+
+  /* ---------- 顶部栏 ---------- */
+  header {
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 0 20px; height: 64px; flex-shrink: 0;
+    display: flex; align-items: center; gap: 14px; box-shadow: var(--shadow-sm);
+    z-index: 5;
+  }
+  .logo {
+    width: 36px; height: 36px; border-radius: 10px; flex-shrink: 0;
+    background: linear-gradient(135deg, var(--primary), var(--primary-2));
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 4px 12px rgba(79,70,229,.3);
+  }
+  .logo svg { width: 20px; height: 20px; }
+  .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: .2px; }
+  .brand .sub { color: var(--muted); font-size: 11px; margin-top: 1px; }
+  .spacer { flex: 1; }
+
+  .kpi { display: flex; gap: 10px; align-items: center; }
+  .kpi-card {
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 6px 14px; min-width: 78px; text-align: center;
+  }
+  .kpi-card .num { font-size: 18px; font-weight: 700; line-height: 1.1; color: var(--text); font-variant-numeric: tabular-nums; }
+  .kpi-card .lbl { font-size: 10px; color: var(--muted); margin-top: 2px; }
+  .kpi-card.live .num { color: var(--running); }
+
+  .status-pill {
+    display: flex; align-items: center; gap: 7px; padding: 7px 14px;
+    border-radius: 20px; background: var(--surface-2);
+    border: 1px solid var(--border); font-size: 12px; color: var(--muted);
+    white-space: nowrap;
+  }
+  .status-pill.on { background: var(--running-soft); color: var(--running); border-color: transparent; }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .status-pill.on .status-dot { background: var(--running); animation: pulse 1.8s infinite; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(16,185,129,.5); }
+    70% { box-shadow: 0 0 0 7px rgba(16,185,129,0); }
+    100% { box-shadow: 0 0 0 0 rgba(16,185,129,0); }
+  }
+
+  .icon-btn {
+    width: 36px; height: 36px; border-radius: 10px; flex-shrink: 0;
+    border: 1px solid var(--border); background: var(--surface-2);
+    display: flex; align-items: center; justify-content: center; padding: 0;
+    transition: background .15s, transform .15s;
+  }
+  .icon-btn:hover { background: var(--primary-soft); transform: translateY(-1px); }
+  .icon-btn svg { width: 18px; height: 18px; }
+
+  /* ---------- 主体 ---------- */
+  .main { flex: 1; display: flex; min-height: 0; gap: 14px; padding: 14px; }
+  .sidebar {
+    width: 320px; flex-shrink: 0; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .panel-title {
+    padding: 14px 16px; font-weight: 700; font-size: 13px;
+    border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px;
+    background: var(--surface);
+  }
+  .panel-title .count {
+    background: var(--primary-soft); color: var(--primary);
+    font-size: 11px; padding: 1px 8px; border-radius: 10px; font-weight: 600;
+  }
+  .room-list { flex: 1; overflow-y: auto; padding: 10px; }
+
+  .room {
+    border: 1px solid var(--border); border-radius: 11px; padding: 11px 12px;
+    margin-bottom: 9px; background: var(--surface);
+    display: flex; align-items: center; gap: 10px;
+    transition: border-color .15s, box-shadow .15s, transform .15s;
+  }
+  .room:hover { border-color: var(--primary-2); box-shadow: var(--shadow-sm); transform: translateY(-1px); }
+  .room.running { border-left: 3px solid var(--running); }
+
+  .pf-badge {
+    width: 34px; height: 34px; border-radius: 9px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 15px; font-weight: 700; color: #fff;
+  }
+  .pf-badge.douyin { background: linear-gradient(135deg, #fe2c55, #ff6b81); }
+  .pf-badge.kuaishou { background: linear-gradient(135deg, #ff7a00, #ffb02e); }
+  .pf-badge.wechat { background: linear-gradient(135deg, #07c160, #4ade80); }
+
+  .room .info { flex: 1; min-width: 0; }
+  .room .name {
+    font-weight: 600; font-size: 13px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .room .meta { color: var(--muted); font-size: 11px; margin-top: 3px; display: flex; align-items: center; gap: 5px; }
+  .room .meta .evt-count { color: var(--primary); font-weight: 600; }
+  .room .meta.error-txt { color: var(--error); }
+  .room .ops { display: flex; gap: 5px; flex-shrink: 0; }
+
+  .btn {
+    border: 1px solid var(--border); background: var(--surface-2);
+    border-radius: 7px; padding: 5px 10px; font-size: 12px;
+    transition: all .15s; white-space: nowrap;
+  }
+  .btn:hover { background: var(--primary-soft); border-color: var(--primary-2); }
+  .btn.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.danger { color: var(--error); }
+  .btn.danger:hover { background: rgba(239,68,68,.1); border-color: var(--error); }
+  .btn.block { width: 100%; justify-content: center; }
+
+  .toolbar-mini { padding: 10px 12px; display: flex; gap: 8px; border-bottom: 1px solid var(--border); }
+  .toolbar-mini .btn { flex: 1; }
+
+  .add-room {
+    padding: 12px; border-top: 1px solid var(--border);
+    background: var(--surface-2); display: grid; gap: 8px;
+  }
+  .add-room .row { display: flex; gap: 7px; }
+  .add-room input, .add-room select {
+    flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--surface); color: var(--text); outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .add-room input:focus, .add-room select:focus {
+    border-color: var(--primary-2); box-shadow: 0 0 0 3px var(--primary-soft);
+  }
+  .add-room .btn { padding: 9px; }
+  .add-room .field-hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
+  .add-room .field-hint.wechat { color: var(--running); }
+  .add-room .row.hidden { display: none; }
+
+  /* ---------- 内容区 ---------- */
+  .content {
+    flex: 1; display: flex; flex-direction: column; min-width: 0;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; box-shadow: var(--shadow); overflow: hidden;
+  }
+  .toolbar {
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 11px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .toolbar .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
+    border-radius: 16px; border: 1px solid var(--border);
+    background: var(--surface-2); font-size: 12px; color: var(--muted);
+    transition: all .15s; user-select: none;
+  }
+  .chip:hover { border-color: var(--c); }
+  .chip.active { color: var(--text); border-color: transparent; background: var(--surface-2); }
+  .chip.active .chip-dot { background: var(--c); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 18%, transparent); }
+  .chip-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); transition: all .15s; }
+  .chip-count {
+    font-size: 11px; color: var(--muted); background: var(--track);
+    padding: 0 6px; border-radius: 8px; font-variant-numeric: tabular-nums; min-width: 18px; text-align: center;
+  }
+  .chip.active .chip-count { color: var(--c); background: color-mix(in srgb, var(--c) 12%, transparent); }
+
+  /* 不用 scroll-behavior: smooth：平滑动画会被连续到达的新消息不断打断，
+     结果是永远停在半路。自动跟随改为直接贴底。
+     overflow-anchor: none：裁剪旧消息时由脚本手动补偿滚动位置，
+     避免浏览器滚动锚定再补一次造成跳动。 */
+  .events { flex: 1; overflow-y: auto; padding: 6px 0; overflow-anchor: none; }
+  .events::-webkit-scrollbar, .room-list::-webkit-scrollbar { width: 8px; }
+  .events::-webkit-scrollbar-thumb, .room-list::-webkit-scrollbar-thumb {
+    background: var(--border); border-radius: 8px;
+  }
+  .events::-webkit-scrollbar-track, .room-list::-webkit-scrollbar-track { background: transparent; }
+
+  .event {
+    display: flex; gap: 11px; align-items: flex-start; padding: 7px 16px;
+    border-bottom: 1px solid var(--border); line-height: 1.55; position: relative;
+  }
+  .events .event:last-child { border-bottom: none; }
+  .event:hover { background: var(--surface-2); }
+  .event.new { animation: slideIn .28s cubic-bezier(.2,.8,.2,1); }
+  @keyframes slideIn {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .event .time {
+    color: var(--muted); font-size: 11px; flex-shrink: 0; width: 58px;
+    font-variant-numeric: tabular-nums; padding-top: 1px;
+  }
+  .ev-badge {
+    font-size: 11px; flex-shrink: 0; width: 46px; text-align: center;
+    padding: 2px 0; border-radius: 6px; font-weight: 600;
+    background: color-mix(in srgb, var(--c) 12%, transparent); color: var(--c);
+  }
+  .event .body { flex: 1; word-break: break-word; min-width: 0; color: var(--text-2); }
+  .event .nick { font-weight: 700; color: var(--text); }
+  .plat-tag {
+    display: inline-block; font-size: 10px; padding: 0 6px; border-radius: 5px;
+    margin-left: 6px; vertical-align: middle; font-weight: 500;
+    background: var(--track); color: var(--muted);
+  }
+  .plat-tag.douyin { background: rgba(254,44,85,.12); color: #fe2c55; }
+  .plat-tag.kuaishou { background: rgba(255,122,0,.14); color: #f97316; }
+  .plat-tag.wechat { background: rgba(7,193,96,.14); color: #10b981; }
+
+  .event[data-kind="chat"]    { --c: var(--chat); }
+  .event[data-kind="gift"]    { --c: var(--gift); }
+  .event[data-kind="like"]    { --c: var(--like); }
+  .event[data-kind="member"]  { --c: var(--member); }
+  .event[data-kind="follow"]  { --c: var(--follow); }
+  .event[data-kind="levelup"] { --c: var(--levelup); }
+  .event[data-kind="stats"]   { --c: var(--stats); }
+  .event[data-kind="status"]  { --c: var(--status); }
+  .event[data-kind="system"]  { --c: var(--system); }
+  .event[data-kind="error"]   { --c: var(--error); }
+  .event[data-kind="gift"] .body, .event[data-kind="like"] .body,
+  .event[data-kind="levelup"] .body { color: var(--c); font-weight: 500; }
+  .event[data-kind="error"] .body { color: var(--c); font-weight: 700; }
+
+  .empty {
+    height: 100%; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; color: var(--muted); gap: 14px; text-align: center; padding: 30px;
+  }
+  .empty .illus {
+    width: 84px; height: 84px; border-radius: 22px;
+    background: linear-gradient(135deg, var(--primary-soft), var(--surface-2));
+    display: flex; align-items: center; justify-content: center; font-size: 38px;
+    border: 1px dashed var(--border);
+  }
+  .empty .t { font-size: 15px; font-weight: 600; color: var(--text-2); }
+  .empty .d { font-size: 12px; max-width: 280px; line-height: 1.7; }
+
+  .toast {
+    position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%) translateY(10px);
+    background: var(--text); color: var(--surface); padding: 9px 18px; border-radius: 8px;
+    font-size: 13px; opacity: 0; transition: opacity .2s, transform .2s;
+    pointer-events: none; z-index: 50; box-shadow: var(--shadow);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* ---------- 转发设置弹窗 ---------- */
+  .settings-backdrop {
+    position: fixed; inset: 0; z-index: 40; display: none;
+    align-items: center; justify-content: center;
+    background: rgba(15, 23, 42, .42);
+  }
+  .settings-backdrop.open { display: flex; }
+  .settings-dialog {
+    width: min(560px, calc(100vw - 32px));
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; box-shadow: var(--shadow); overflow: hidden;
+  }
+  .settings-header {
+    display: flex; align-items: center; gap: 10px;
+    padding: 13px 16px; border-bottom: 1px solid var(--border);
+    font-weight: 700;
+  }
+  .settings-header .spacer { flex: 1; }
+  .settings-header .icon-btn { width: 28px; height: 28px; border-radius: 8px; font-size: 16px; }
+  .settings-body { padding: 16px 18px; display: grid; gap: 12px; }
+  .switch-row { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .switch-row input { width: 16px; height: 16px; accent-color: var(--primary); }
+  .field-row { display: grid; grid-template-columns: 88px 1fr; gap: 10px; align-items: center; }
+  .field-row label { color: var(--text-2); }
+  .field-row input {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--surface-2); outline: none;
+  }
+  .field-row input:focus { border-color: var(--primary-2); box-shadow: 0 0 0 3px var(--primary-soft); }
+  .field-row select {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--surface-2); outline: none;
+  }
+  .field-row select:focus { border-color: var(--primary-2); box-shadow: 0 0 0 3px var(--primary-soft); }
+  .field-row.hidden, .add-room .row.hidden { display: none; }
+  .settings-section {
+    font-weight: 700; color: var(--text-2); border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }
+  .settings-section:first-child { border-top: none; padding-top: 0; }
+  .settings-body .field-hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
+  .settings-body .field-hint.wechat { color: var(--running); }
+  .settings-dialog.room-dialog { width: min(460px, calc(100vw - 32px)); }
+  .settings-dialog.export-dialog { width: min(640px, calc(100vw - 32px)); }
+  .check-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+    gap: 7px 10px;
+  }
+  .check-grid label {
+    display: flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--text-2); cursor: pointer;
+  }
+  .check-grid input { accent-color: var(--primary); width: 15px; height: 15px; }
+  .mini-actions { display: flex; gap: 6px; margin-top: -4px; }
+  .mini-actions .btn { padding: 3px 10px; font-size: 11px; }
+  .settings-hint { color: var(--muted); font-size: 11px; line-height: 1.7; }
+  .settings-status {
+    color: var(--text-2); font-size: 11px; line-height: 1.6;
+    padding: 8px 10px; border-radius: 8px; background: var(--surface-2);
+    border: 1px solid var(--border); word-break: break-all;
+  }
+  .settings-footer {
+    display: flex; justify-content: flex-end; gap: 8px;
+    padding: 12px 16px; border-top: 1px solid var(--border); background: var(--surface-2);
+  }
+  .settings-footer .btn { padding: 7px 16px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">
+    <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+    </svg>
+  </div>
+  <div class="brand">
+    <h1>直播弹幕监控器</h1>
+    <div class="sub">多平台实时聚合看板</div>
+  </div>
+  <span class="spacer"></span>
+  <div class="kpi">
+    <div class="kpi-card live"><div class="num" id="kpiRunning">0</div><div class="lbl">运行中</div></div>
+    <div class="kpi-card"><div class="num" id="kpiTotal">0</div><div class="lbl">累计事件</div></div>
+  </div>
+  <div class="status-pill" id="connBadge"><span class="status-dot"></span><span id="connText">未启动抓取</span></div>
+  <button class="btn" id="dashboardBtn" title="打开聚合看板">📊 看板</button>
+  <button class="btn" id="settingsBtn" title="转发设置">⚙ 设置</button>
+  <button class="icon-btn" id="themeBtn" title="切换主题">
+    <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+    </svg>
+  </button>
+</header>
+
+<div class="main">
+  <aside class="sidebar">
+    <div class="panel-title">
+      <span>监控房间</span>
+      <span class="count" id="roomCount">0</span>
+      <span class="spacer"></span>
+    </div>
+    <div class="toolbar-mini">
+      <button class="btn primary" id="startAll">▶ 全部启动</button>
+      <button class="btn" id="stopAll">■ 全部停止</button>
+    </div>
+    <div id="roomList" class="room-list"></div>
+    <div class="add-room">
+      <div class="row" id="roomRow">
+        <select id="newPlatform"></select>
+        <input id="newRoom" placeholder="房间号 / 短号">
+      </div>
+      <div class="field-hint" id="roomHint">房间号填直播网页地址里的标识</div>
+      <input id="newNote" placeholder="备注（可选）">
+      <button id="addRoom" class="btn primary block">＋ 添加房间</button>
+    </div>
+  </aside>
+
+  <section class="content">
+    <div class="toolbar">
+      <div class="chips" id="filters"></div>
+      <span class="spacer"></span>
+      <button class="btn" id="exportEvents">⬇ 导出</button>
+      <button class="btn" id="clearEvents">清空</button>
+    </div>
+    <div id="events" class="events">
+      <div class="empty">
+        <div class="illus">📺</div>
+        <div class="t">等待弹幕流入</div>
+        <div class="d">点击左侧「全部启动」开始抓取，实时弹幕、礼物、点赞会在这里滚动显示。</div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div id="settingsModal" class="settings-backdrop">
+  <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="settings-header">
+      <span id="settingsTitle">运行设置</span>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="closeSettings" title="关闭" aria-label="关闭">×</button>
+    </div>
+    <div class="settings-body">
+      <div class="settings-section">浏览器后台模式（视频号）</div>
+      <div class="field-row">
+        <label for="bgMode">登录后</label>
+        <select id="bgMode">
+          <option value="minimize">最小化到任务栏</option>
+          <option value="hide">完全隐藏（任务栏也不显示）</option>
+          <option value="none">不收起</option>
+        </select>
+      </div>
+      <div class="settings-hint">hide 会让浏览器窗口和任务栏图标都消失，但抓取仍在后台运行；修改后需重启视频号房间才生效。</div>
+      <div class="settings-status" id="bgStatus">正在读取后台模式…</div>
+      <div class="settings-section">事件转发</div>
+      <label class="switch-row"><input type="checkbox" id="fwdEnabled">启用转发</label>
+      <div class="field-row">
+        <label for="fwdUrl">后台地址</label>
+        <input id="fwdUrl" type="text" placeholder="http://127.0.0.1:8787/api/events" spellcheck="false">
+      </div>
+      <div class="field-row">
+        <label for="fwdTimeout">超时（秒）</label>
+        <input id="fwdTimeout" type="number" min="0.1" step="0.1" value="3">
+      </div>
+      <div class="settings-hint">启用后，抓取到的弹幕会以 POST JSON 实时推送到该地址；保存后立即生效，无需重启抓取。</div>
+      <div class="settings-status" id="fwdStatus">正在读取当前设置…</div>
+    </div>
+    <div class="settings-footer">
+      <button class="btn" id="cancelSettings">取消</button>
+      <button class="btn primary" id="saveSettings">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="roomModal" class="settings-backdrop">
+  <div class="settings-dialog room-dialog" role="dialog" aria-modal="true" aria-labelledby="roomModalTitle">
+    <div class="settings-header">
+      <span id="roomModalTitle">编辑直播间</span>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="closeRoomModal" title="关闭" aria-label="关闭">×</button>
+    </div>
+    <div class="settings-body">
+      <div class="field-row">
+        <label for="editPlatform">平台</label>
+        <select id="editPlatform"></select>
+      </div>
+      <div class="field-row" id="editRoomRow">
+        <label for="editRoom">房间号</label>
+        <input id="editRoom" type="text" placeholder="房间号 / 短号" spellcheck="false">
+      </div>
+      <div class="field-row">
+        <label for="editNote">备注</label>
+        <input id="editNote" type="text" placeholder="备注（可选）" spellcheck="false">
+      </div>
+      <label class="switch-row"><input type="checkbox" id="editEnabled">启用该房间</label>
+      <div class="field-hint" id="editRoomHint"></div>
+    </div>
+    <div class="settings-footer">
+      <button class="btn" id="cancelRoomModal">取消</button>
+      <button class="btn primary" id="saveRoom">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="exportModal" class="settings-backdrop">
+  <div class="settings-dialog export-dialog" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
+    <div class="settings-header">
+      <span id="exportModalTitle">导出事件</span>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="closeExportModal" title="关闭" aria-label="关闭">×</button>
+    </div>
+    <div class="settings-body">
+      <div class="settings-section">平台</div>
+      <div class="mini-actions">
+        <button class="btn" id="expPlatformAll">全选</button>
+        <button class="btn" id="expPlatformNone">取消</button>
+      </div>
+      <div class="check-grid" id="expPlatforms"></div>
+      <div class="settings-section">信息类型</div>
+      <div class="mini-actions">
+        <button class="btn" id="expKindAll">全选</button>
+        <button class="btn" id="expKindNone">取消</button>
+      </div>
+      <div class="check-grid" id="expKinds"></div>
+      <div class="settings-section">导出选项</div>
+      <div class="field-row">
+        <label for="expFormat">格式</label>
+        <select id="expFormat">
+          <option value="csv">CSV（可用 Excel 打开）</option>
+          <option value="json">JSON（含完整字段）</option>
+        </select>
+      </div>
+      <div class="settings-hint">点击「导出文件」会弹出系统「另存为」窗口，保存到你选择的位置。</div>
+      <div class="settings-status" id="expStatus">正在计算匹配条数…</div>
+    </div>
+    <div class="settings-footer">
+      <button class="btn" id="cancelExportModal">取消</button>
+      <button class="btn primary" id="doExport">导出文件</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const KINDS = [
+  ['chat','弹幕'],['gift','礼物'],['like','点赞'],['member','进场'],
+  ['follow','关注'],['levelup','等级'],['stats','统计'],['status','状态'],
+  ['system','系统'],['error','错误']
+];
+const KIND_LABEL = Object.fromEntries(KINDS);
+const KIND_COLOR = {
+  chat:'#64748b', gift:'#f59e0b', like:'#ec4899', member:'#3b82f6', follow:'#10b981',
+  levelup:'#8b5cf6', stats:'#94a3b8', status:'#06b6d4', system:'#64748b', error:'#ef4444'
+};
+const PLATFORM_NAME = { douyin:'抖音', kuaishou:'快手', wechat:'视频号' };
+const PLATFORM_ICON = { douyin:'♪', kuaishou:'⚡', wechat:'视' };
+const PLATFORM_KEY = { '抖音':'douyin', '快手':'kuaishou', '视频号':'wechat' };
+
+const enabledKinds = new Set(KINDS.map(k => k[0]));
+const kindCount = Object.fromEntries(KINDS.map(k => [k[0], 0]));
+const eventsEl = document.getElementById('events');
+let eventCount = 0;
+let lastRoomsSig = '';
+let platformOptions = [];
+let exportMatched = 0;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function pkey(p) { return PLATFORM_KEY[p] || p || ''; }
+
+/* ---------- 后端适配层：REST + WebSocket（替代 pywebview 桥接） ---------- */
+async function request(path, options = {}) {
+  const resp = await fetch(path, {
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    ...options,
+  });
+  const text = await resp.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+  if (!resp.ok) {
+    const msg = (data && (data.error || data.message)) || ('HTTP ' + resp.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+function qs(obj) {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (Array.isArray(v)) { if (v.length) p.set(k, v.join(',')); }
+    else if (v !== undefined && v !== null && v !== '') p.set(k, v);
+  }
+  return p.toString();
+}
+function dispatch(name, args) {
+  switch (name) {
+    case 'get_rooms':
+      return request('/api/rooms');
+    case 'get_events':
+      return request('/api/events?limit=200');
+    case 'add_room':
+      return request('/api/rooms', {
+        method: 'POST',
+        body: JSON.stringify({ platform: args[0], room: args[1], note: args[2] }),
+      });
+    case 'remove_room':
+      return request('/api/rooms?' + qs({ platform: args[0], room: args[1] }), { method: 'DELETE' });
+    case 'update_room':
+      return request('/api/rooms', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          platform: args[0], room: args[1],
+          patch: { platform: args[2], room: args[3], note: args[4], enabled: args[5] },
+        }),
+      });
+    case 'start_room':
+      return request('/api/rooms/start', {
+        method: 'POST',
+        body: JSON.stringify({ platform: args[0], room: args[1] }),
+      });
+    case 'stop_room':
+      return request('/api/rooms/stop', {
+        method: 'POST',
+        body: JSON.stringify({ platform: args[0], room: args[1] }),
+      });
+    case 'start_all':
+      return request('/api/rooms/start-all', { method: 'POST', body: '{}' });
+    case 'stop_all':
+      return request('/api/rooms/stop-all', { method: 'POST', body: '{}' });
+    case 'clear_events':
+      return request('/api/clear', { method: 'POST', body: '{}' });
+    case 'get_background_mode':
+      return request('/api/settings').then(s => s.background_mode);
+    case 'save_background_mode':
+      return request('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ background_mode: args[0] }),
+      }).then(s => s.error ? s : { ok: true, mode: args[0], restart_required: true, warning: s.warning });
+    case 'get_forward_settings':
+      return request('/api/settings').then(s => s.forward);
+    case 'save_forward_settings':
+      return request('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ forward: { enabled: args[0], url: args[1], timeout: args[2] } }),
+      }).then(s => s.error ? s : { ok: true, settings: s.forward, warning: s.warning });
+    case 'get_events_for_export':
+      return request('/api/export/preview?' + qs({ platforms: args[0], kinds: args[1] }));
+    default:
+      return Promise.reject(new Error('未知接口 ' + name));
+  }
+}
+function api(name, ...args) {
+  return dispatch(name, args).catch(e => { toast('调用失败: ' + (e.message || e)); return null; });
+}
+
+/* ---------- 主题 ---------- */
+const SUN_ICON = '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>';
+const MOON_ICON = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+function applyTheme(dark) {
+  document.body.classList.toggle('dark', dark);
+  document.getElementById('themeIcon').innerHTML = dark ? SUN_ICON : MOON_ICON;
+  try { localStorage.setItem('dm_theme', dark ? 'dark' : 'light'); } catch (e) {}
+}
+(function initTheme() {
+  let saved = 'light';
+  try { saved = localStorage.getItem('dm_theme') || 'light'; } catch (e) {}
+  applyTheme(saved === 'dark');
+})();
+document.getElementById('themeBtn').onclick = () =>
+  applyTheme(!document.body.classList.contains('dark'));
+
+/* ---------- 运行设置（后台模式 + 转发） ---------- */
+const settingsModal = document.getElementById('settingsModal');
+
+function openSettings() {
+  settingsModal.classList.add('open');
+  api('get_background_mode').then(bg => {
+    if (!bg) return;
+    document.getElementById('bgMode').value = bg.mode || 'minimize';
+    document.getElementById('bgStatus').textContent = '修改后需重启视频号房间才生效';
+  });
+  api('get_forward_settings').then(s => {
+    if (!s) return;
+    document.getElementById('fwdEnabled').checked = !!s.enabled;
+    document.getElementById('fwdUrl').value = s.url || '';
+    document.getElementById('fwdTimeout').value = s.timeout == null ? 3 : s.timeout;
+    const stats = s.stats || {};
+    document.getElementById('fwdStatus').textContent = s.active
+      ? '当前生效：' + s.url + ' · 已发送 ' + (stats.sent || 0) + ' 条，失败 ' + (stats.failed || 0) + ' 条'
+      : (s.enabled ? '配置已启用，等待事件' : '当前未启用转发');
+  });
+}
+function closeSettings() { settingsModal.classList.remove('open'); }
+function saveSettings() {
+  const enabled = document.getElementById('fwdEnabled').checked;
+  const url = document.getElementById('fwdUrl').value.trim();
+  const rawTimeout = Number(document.getElementById('fwdTimeout').value);
+  const timeout = Number.isFinite(rawTimeout) && rawTimeout >= 0 ? rawTimeout : 3;
+  const mode = document.getElementById('bgMode').value;
+  api('save_forward_settings', enabled, url, timeout).then(fwd => {
+    if (!fwd) return null;
+    if (fwd.error) { toast('转发保存失败：' + fwd.error); return null; }
+    return api('save_background_mode', mode).then(bg => ({ fwd, bg }));
+  }).then(result => {
+    if (!result) return;
+    const { fwd, bg } = result;
+    if (!bg) return;
+    if (bg.error) { toast('后台模式保存失败：' + bg.error); return; }
+    closeSettings();
+    const warnings = [fwd.warning, bg.warning].filter(Boolean);
+    if (warnings.length) { toast(warnings.join('；')); return; }
+    toast('设置已保存' + (enabled ? '，转发已启用' : '，转发已关闭'));
+  });
+}
+document.getElementById('settingsBtn').onclick = openSettings;
+document.getElementById('dashboardBtn').onclick = () => window.open('/dashboard/', '_blank');
+document.getElementById('closeSettings').onclick = closeSettings;
+document.getElementById('cancelSettings').onclick = closeSettings;
+document.getElementById('saveSettings').onclick = saveSettings;
+
+settingsModal.addEventListener('click', e => {
+  if (e.target === settingsModal) closeSettings();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { closeSettings(); closeRoomModal(); closeExport(); }
+});
+
+/* ---------- 双击编辑直播间 ---------- */
+const roomModal = document.getElementById('roomModal');
+let editingRoom = null;
+
+function toggleWechatRoom(selectEl, inputEl, rowEl, hintEl) {
+  const isWechat = selectEl.value === 'wechat';
+  if (rowEl) rowEl.classList.toggle('hidden', isWechat);
+  if (hintEl) {
+    hintEl.textContent = isWechat
+      ? '视频号无需房间号：自动进入后台正在直播的直播间'
+      : '房间号填直播网页地址里的标识';
+    hintEl.classList.toggle('wechat', isWechat);
+  }
+  if (inputEl && isWechat && !inputEl.value) inputEl.value = 'wechat-live';
+  if (inputEl && !isWechat && inputEl.value === 'wechat-live') inputEl.value = '';
+}
+function closeRoomModal() { roomModal.classList.remove('open'); }
+function openRoomEditor(room) {
+  editingRoom = room;
+  const sel = document.getElementById('editPlatform');
+  if (sel.options.length === 0) sel.innerHTML = document.getElementById('newPlatform').innerHTML;
+  sel.value = pkey(room.platform);
+  document.getElementById('editRoom').value = room.room || '';
+  document.getElementById('editNote').value = room.note || '';
+  document.getElementById('editEnabled').checked = room.enabled !== false;
+  toggleWechatRoom(
+    sel, document.getElementById('editRoom'),
+    document.getElementById('editRoomRow'), document.getElementById('editRoomHint')
+  );
+  roomModal.classList.add('open');
+}
+function saveRoomEdit() {
+  if (!editingRoom) return;
+  const platform = document.getElementById('editPlatform').value;
+  const room = document.getElementById('editRoom').value.trim();
+  const note = document.getElementById('editNote').value.trim();
+  const enabled = document.getElementById('editEnabled').checked;
+  if (platform !== 'wechat' && !room) { toast('请填写房间号'); return; }
+  api('update_room', editingRoom.platform, editingRoom.room, platform, room, note, enabled).then(res => {
+    if (!res) return;
+    if (res.error) { toast(res.error); return; }
+    closeRoomModal();
+    toast('房间已更新');
+    refresh();
+  });
+}
+document.getElementById('closeRoomModal').onclick = closeRoomModal;
+document.getElementById('cancelRoomModal').onclick = closeRoomModal;
+document.getElementById('saveRoom').onclick = saveRoomEdit;
+document.getElementById('editPlatform').onchange = () => toggleWechatRoom(
+  document.getElementById('editPlatform'), document.getElementById('editRoom'),
+  document.getElementById('editRoomRow'), document.getElementById('editRoomHint')
+);
+roomModal.addEventListener('click', e => {
+  if (e.target === roomModal) closeRoomModal();
+});
+
+/* ---------- 数据导出 ---------- */
+const exportModal = document.getElementById('exportModal');
+let exportTimer = null;
+
+function openExport() {
+  buildExportOptions();
+  exportModal.classList.add('open');
+  previewExport();
+}
+function closeExport() { exportModal.classList.remove('open'); }
+
+function buildExportOptions() {
+  const pbox = document.getElementById('expPlatforms');
+  if (!pbox.children.length) {
+    const options = platformOptions.length
+      ? platformOptions
+      : Object.keys(PLATFORM_NAME).map(k => ({ key: k, label: PLATFORM_NAME[k] }));
+    for (const p of options) {
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.value = p.key; cb.checked = true;
+      cb.className = 'exp-platform';
+      label.appendChild(cb); label.appendChild(document.createTextNode(p.label));
+      pbox.appendChild(label);
+    }
+  }
+  const kbox = document.getElementById('expKinds');
+  if (!kbox.children.length) {
+    for (const [kind, labelText] of KINDS) {
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.value = kind; cb.checked = true;
+      cb.className = 'exp-kind';
+      label.appendChild(cb); label.appendChild(document.createTextNode(labelText));
+      kbox.appendChild(label);
+    }
+  }
+}
+function exportFilters() {
+  return {
+    platforms: Array.from(document.querySelectorAll('.exp-platform:checked')).map(el => el.value),
+    kinds: Array.from(document.querySelectorAll('.exp-kind:checked')).map(el => el.value),
+  };
+}
+function previewExport() {
+  const f = exportFilters();
+  const status = document.getElementById('expStatus');
+  if (!f.platforms.length || !f.kinds.length) {
+    status.textContent = '请至少选择一个平台和一个信息类型';
+    exportMatched = 0;
+    return;
+  }
+  api('get_events_for_export', f.platforms, f.kinds).then(res => {
+    if (!res) return;
+    exportMatched = res.matched || 0;
+    status.textContent = `匹配 ${exportMatched} 条（本次运行共 ${res.total} 条，最多保留 ${res.limit} 条）`;
+  });
+}
+function schedulePreview() {
+  clearTimeout(exportTimer);
+  exportTimer = setTimeout(previewExport, 120);
+}
+function doExport() {
+  const f = exportFilters();
+  if (!f.platforms.length || !f.kinds.length) {
+    toast('请至少选择一个平台和一个信息类型'); return;
+  }
+  const fmt = document.getElementById('expFormat').value;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const ext = fmt === 'json' ? 'json' : 'csv';
+  const defaultName = `弹幕事件_${stamp}.${ext}`;
+  const url = '/api/export?' + qs({ platforms: f.platforms, kinds: f.kinds, format: fmt });
+
+  (async () => {
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const blob = await resp.blob();
+      // 优先用「另存为」对话框（Chromium / Edge / WebView2），否则退回下载
+      if (window.showSaveFilePicker) {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: defaultName,
+          types: [{
+            description: fmt === 'json' ? 'JSON 文件' : 'CSV 文件',
+            accept: { [fmt === 'json' ? 'application/json' : 'text/csv']: ['.' + ext] },
+          }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        toast('已导出 ' + exportMatched + ' 条：' + defaultName);
+      } else {
+        const a = document.createElement('a');
+        const href = URL.createObjectURL(blob);
+        a.href = href; a.download = defaultName;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(href), 1000);
+        toast('已导出 ' + exportMatched + ' 条：' + defaultName);
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;   // 用户取消保存
+      toast('导出失败：' + (err.message || err));
+    }
+  })();
+}
+function setExportChecks(selector, checked) {
+  document.querySelectorAll(selector).forEach(el => { el.checked = checked; });
+  schedulePreview();
+}
+document.getElementById('exportEvents').onclick = openExport;
+document.getElementById('closeExportModal').onclick = closeExport;
+document.getElementById('cancelExportModal').onclick = closeExport;
+document.getElementById('doExport').onclick = doExport;
+document.getElementById('expPlatformAll').onclick = () => setExportChecks('.exp-platform', true);
+document.getElementById('expPlatformNone').onclick = () => setExportChecks('.exp-platform', false);
+document.getElementById('expKindAll').onclick = () => setExportChecks('.exp-kind', true);
+document.getElementById('expKindNone').onclick = () => setExportChecks('.exp-kind', false);
+document.addEventListener('change', e => {
+  if (e.target.classList.contains('exp-platform') || e.target.classList.contains('exp-kind')) {
+    schedulePreview();
+  }
+});
+exportModal.addEventListener('click', e => {
+  if (e.target === exportModal) closeExport();
+});
+
+/* ---------- 过滤 + 统计胶囊 ---------- */
+function buildFilters() {
+  const box = document.getElementById('filters');
+  box.innerHTML = '';
+  for (const [kind, label] of KINDS) {
+    const b = document.createElement('button');
+    b.className = 'chip active';
+    b.style.setProperty('--c', KIND_COLOR[kind]);
+    b.dataset.kind = kind;
+    b.innerHTML = '<span class="chip-dot"></span>' + label +
+                  ' <span class="chip-count" id="cnt-' + kind + '">0</span>';
+    b.onclick = () => {
+      if (enabledKinds.has(kind)) { enabledKinds.delete(kind); b.classList.remove('active'); }
+      else { enabledKinds.add(kind); b.classList.add('active'); }
+    };
+    box.appendChild(b);
+  }
+}
+
+/* ---------- 平台联动：视频号不需要房间号 ---------- */
+function updateRoomField() {
+  toggleWechatRoom(
+    document.getElementById('newPlatform'), document.getElementById('newRoom'),
+    document.getElementById('roomRow'), document.getElementById('roomHint')
+  );
+}
+
+/* ---------- 房间列表 ---------- */
+function renderRooms(data) {
+  if (!data) return;
+  const { rooms, running, platforms } = data;
+
+  // 顶部指标实时更新（不受列表缓存影响）
+  // kpiTotal 统一跟随页面计数，与类型胶囊一致，"清空"后才能归零
+  document.getElementById('kpiRunning').textContent = running;
+  document.getElementById('roomCount').textContent = rooms.length;
+  const badge = document.getElementById('connBadge');
+  const badgeTxt = document.getElementById('connText');
+  if (running > 0) {
+    badge.classList.add('on');
+    badgeTxt.textContent = running + ' 个房间运行中';
+  } else {
+    badge.classList.remove('on');
+    badgeTxt.textContent = '未启动抓取';
+  }
+
+  const sel = document.getElementById('newPlatform');
+  if (sel.options.length === 0) {
+    platformOptions = (platforms || []).map(p => ({ key: PLATFORM_KEY[p] || p, label: p }));
+    for (const p of platforms) {
+      // p 是中文标签，value 用平台标识（前端判断视频号更可靠；后端 add_room
+      // 的 _resolve_platform 对标识与中文标签都能识别）
+      const o = document.createElement('option');
+      o.value = PLATFORM_KEY[p] || p; o.textContent = p; sel.appendChild(o);
+    }
+    sel.onchange = updateRoomField;
+    updateRoomField();
+  }
+
+  const sig = JSON.stringify(rooms.map(r => [r.platform, r.room, r.note, r.enabled, r.running, r.error, r.event_count]));
+  if (sig === lastRoomsSig) return;
+  lastRoomsSig = sig;
+
+  const list = document.getElementById('roomList');
+  list.innerHTML = '';
+  if (!rooms.length) {
+    list.innerHTML = '<div class="empty" style="padding:20px;gap:6px"><div class="d">暂无房间，请在下方添加</div></div>';
+    return;
+  }
+  for (const r of rooms) {
+    const pk = pkey(r.platform);
+    const div = document.createElement('div');
+    div.className = 'room' + (r.running ? ' running' : '');
+    div.title = '双击编辑房间';
+    div.ondblclick = e => {
+      if (e.target.closest('.ops')) return;
+      openRoomEditor(r);
+    };
+
+    const badgeEl = document.createElement('div');
+    badgeEl.className = 'pf-badge ' + pk;
+    badgeEl.textContent = PLATFORM_ICON[pk] || (PLATFORM_NAME[pk] || r.platform || '?').charAt(0);
+
+    const info = document.createElement('div'); info.className = 'info';
+    const nameHtml = '<div class="name">' + esc(r.label) + '</div>';
+    let metaHtml;
+    if (r.error) {
+      metaHtml = '<div class="meta error-txt">⚠ ' + esc(r.error) + '</div>';
+    } else if (r.running) {
+      metaHtml = '<div class="meta"><span class="evt-count">' + r.event_count + '</span> 条事件 · 运行中</div>';
+    } else if (r.enabled === false) {
+      metaHtml = '<div class="meta">已停用 · <span class="evt-count">' + r.event_count + '</span> 条事件</div>';
+    } else {
+      metaHtml = '<div class="meta">已停止 · <span class="evt-count">' + r.event_count + '</span> 条事件</div>';
+    }
+    info.innerHTML = nameHtml + metaHtml;
+
+    const ops = document.createElement('div'); ops.className = 'ops';
+    if (r.running) {
+      const b = document.createElement('button'); b.className = 'btn'; b.textContent = '停止';
+      b.onclick = () => api('stop_room', r.platform, r.room).then(refresh); ops.appendChild(b);
+    } else {
+      const b = document.createElement('button'); b.className = 'btn primary'; b.textContent = '启动';
+      b.onclick = () => api('start_room', r.platform, r.room).then(refresh); ops.appendChild(b);
+    }
+    const del = document.createElement('button'); del.className = 'btn danger'; del.textContent = '删除';
+    del.onclick = () => api('remove_room', r.platform, r.room).then(refresh); ops.appendChild(del);
+
+    div.appendChild(badgeEl); div.appendChild(info); div.appendChild(ops);
+    list.appendChild(div);
+  }
+}
+
+/* ---------- 事件流 ---------- */
+/** 距底部小于该像素即视为「贴底」，新消息到达时继续自动跟随。 */
+const FOLLOW_THRESHOLD = 48;
+/** 用户是否停在底部：停在底部就跟随新消息，向上翻阅时不再抢滚动。 */
+let followBottom = true;
+
+/** 事件区当前是否已贴底。 */
+function isAtBottom () {
+  return eventsEl.scrollHeight - eventsEl.scrollTop - eventsEl.clientHeight <= FOLLOW_THRESHOLD;
+}
+
+/** 立即滚到最新一条（不做平滑动画，保证连续刷屏也能直接到底）。 */
+function scrollToBottom () {
+  eventsEl.scrollTop = eventsEl.scrollHeight;
+}
+
+/* 用户手动滚动时更新跟随状态：离开底部就暂停跟随，滚回底部自动恢复。 */
+eventsEl.addEventListener('scroll', () => {
+  followBottom = isAtBottom();
+}, { passive: true });
+
+function appendEvents(list) {
+  if (!list || !list.length) return;
+  const empty = eventsEl.querySelector('.empty');
+  if (empty) empty.remove();
+  // 追加前的位置决定要不要跟随：先记住，别等追加完再判断（高度已经变了）
+  const keepAtBottom = followBottom || isAtBottom();
+  for (const e of list) {
+    const pk = pkey(e.platform);
+    const pName = PLATFORM_NAME[pk] || e.platform || '';
+    const platTag = pName ? '<span class="plat-tag ' + pk + '">' + esc(pName) + '</span>' : '';
+    const div = document.createElement('div');
+    div.className = 'event new';
+    div.dataset.kind = e.kind;
+    div.innerHTML =
+      '<span class="time">' + esc(e.time) + '</span>' +
+      '<span class="ev-badge">' + esc(KIND_LABEL[e.kind] || e.kind) + '</span>' +
+      '<span class="body"><span class="nick">' + esc(e.nickname || '') + '</span> ' + esc(e.text || '') + platTag + '</span>';
+    if (!enabledKinds.has(e.kind)) div.style.display = 'none';
+    eventsEl.appendChild(div);
+    // 统计（即使被过滤隐藏也计数）
+    if (kindCount[e.kind] != null) {
+      kindCount[e.kind]++;
+      const c = document.getElementById('cnt-' + e.kind);
+      if (c) c.textContent = kindCount[e.kind];
+    }
+    eventCount++;
+  }
+  document.getElementById('kpiTotal').textContent = eventCount;
+  // 超出上限时移除最旧的一条，并按移除的高度补偿滚动位置，画面不跳动
+  let removed = 0;
+  while (eventsEl.children.length > 2000) {
+    const first = eventsEl.firstChild;
+    removed += first.offsetHeight;
+    eventsEl.removeChild(first);
+  }
+  if (removed) eventsEl.scrollTop += removed;
+  if (keepAtBottom) {
+    scrollToBottom();
+    followBottom = true;
+  }
+}
+
+/* 过滤切换时同步显示/隐藏已有事件 */
+function applyFilterToDom() {
+  for (const el of eventsEl.querySelectorAll('.event')) {
+    el.style.display = enabledKinds.has(el.dataset.kind) ? '' : 'none';
+  }
+}
+document.getElementById('filters').addEventListener('click', e => {
+  if (e.target.closest('.chip')) setTimeout(applyFilterToDom, 0);
+});
+
+/* ---------- 实时事件流（WebSocket） ---------- */
+/** 把后端事件转成页面渲染用的结构。 */
+function toViewEvent(e) {
+  const ts = e.timestamp ? new Date(e.timestamp * 1000) : new Date();
+  const pad = n => String(n).padStart(2, '0');
+  let text = e.content || '';
+  if (e.kind === 'member') text = '进入了直播间';
+  else if (e.kind === 'follow') text = '关注了主播';
+  else if (e.kind === 'levelup') {
+    const ex = e.extra || {};
+    text = '等级提升 ' + (ex.from_level != null ? ex.from_level : '?') +
+           ' -> ' + (ex.to_level != null ? ex.to_level : '?');
+  } else if (e.kind === 'gift' && !text && e.gift_name) {
+    text = '送出 ' + e.gift_name + (e.gift_count ? ' x' + e.gift_count : '');
+  }
+  return {
+    time: pad(ts.getHours()) + ':' + pad(ts.getMinutes()) + ':' + pad(ts.getSeconds()),
+    timestamp: e.timestamp,
+    kind: e.kind,
+    nickname: e.nickname || '',
+    text: text,
+    platform: e.platform || '',
+  };
+}
+
+/** 清空页面上的事件流与计数。 */
+function resetEventsDom() {
+  eventsEl.innerHTML = '<div class="empty"><div class="illus">📺</div><div class="t">等待弹幕流入</div><div class="d">点击左侧「全部启动」开始抓取，实时弹幕、礼物、点赞会在这里滚动显示。</div></div>';
+  eventCount = 0;
+  for (const k of KINDS) kindCount[k[0]] = 0;
+  for (const [k] of KINDS) { const c = document.getElementById('cnt-' + k); if (c) c.textContent = '0'; }
+  document.getElementById('kpiTotal').textContent = '0';
+}
+
+let ws = null;
+let wsRetry = 0;
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  try {
+    ws = new WebSocket(proto + '//' + location.host + '/ws');
+  } catch (e) {
+    setTimeout(connectWs, 2000); return;
+  }
+  ws.onopen = () => { wsRetry = 0; };
+  ws.onmessage = ev => {
+    let msg = null;
+    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    if (!msg) return;
+    if (msg.type === 'history' || msg.type === 'event') {
+      appendEvents((msg.events || []).map(toViewEvent));
+    } else if (msg.type === 'cleared') {
+      resetEventsDom();
+    }
+  };
+  ws.onclose = () => {
+    wsRetry = Math.min(wsRetry + 1, 5);
+    setTimeout(connectWs, 500 * wsRetry);
+  };
+  ws.onerror = () => { try { ws.close(); } catch (e) {} };
+}
+
+function refresh() { api('get_rooms').then(renderRooms); }
+function poll() { refresh(); setTimeout(poll, 1000); }
+
+document.getElementById('startAll').onclick = () => api('start_all').then(refresh);
+document.getElementById('stopAll').onclick = () => api('stop_all').then(refresh);
+document.getElementById('addRoom').onclick = () => {
+  const platform = document.getElementById('newPlatform').value;
+  const room = document.getElementById('newRoom').value.trim();
+  const note = document.getElementById('newNote').value.trim();
+  // 视频号不需要房间号，后端会自动填 wechat-live 占位符
+  if (!room && platform !== 'wechat') { toast('请填写房间号'); return; }
+  api('add_room', platform, room, note).then(res => {
+    if (res && res.error) { toast(res.error); return; }
+    document.getElementById('newRoom').value = '';
+    document.getElementById('newNote').value = '';
+    toast('已添加房间'); refresh();
+  });
+};
+document.getElementById('clearEvents').onclick = () => {
+  api('clear_events').then(resetEventsDom);
+};
+
+buildFilters();
+connectWs();
+refresh();
+poll();
+</script>
+</body>
+</html>

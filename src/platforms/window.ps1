@@ -42,22 +42,31 @@ function Get-ChromePids([string]$dir) {
     $target = ''
     try { $target = [System.IO.Path]::GetFullPath($dir).TrimEnd('\') } catch { return @() }
 
+    # Chromium-family browsers use different executable names: Playwright's
+    # bundled build is chrome.exe, system Edge is msedge.exe, system Chrome is
+    # chrome.exe again. Matching only chrome.exe means that when the packaged
+    # app falls back to a system browser, NO window is found at all -- so the
+    # QR code never comes to the foreground and login appears to fail.
+    $names = @('chrome.exe', 'msedge.exe', 'brave.exe', 'chromium.exe')
+
     $found = @()
-    foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name='chrome.exe'")) {
-        $cmd = $proc.CommandLine
-        if (-not $cmd) { continue }
-        if ($cmd -notlike '*--user-data-dir=*') { continue }
-        $matched = $false
-        foreach ($part in ($cmd -split '\s+')) {
-            if ($part -like '--user-data-dir=*') {
-                $value = $part.Substring(16).Trim('"')
-                try {
-                    $full = [System.IO.Path]::GetFullPath($value).TrimEnd('\')
-                    if ($full -eq $target) { $matched = $true }
-                } catch { }
+    foreach ($name in $names) {
+        foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name='$name'")) {
+            $cmd = $proc.CommandLine
+            if (-not $cmd) { continue }
+            if ($cmd -notlike '*--user-data-dir=*') { continue }
+            $matched = $false
+            foreach ($part in ($cmd -split '\s+')) {
+                if ($part -like '--user-data-dir=*') {
+                    $value = $part.Substring(16).Trim('"')
+                    try {
+                        $full = [System.IO.Path]::GetFullPath($value).TrimEnd('\')
+                        if ($full -eq $target) { $matched = $true }
+                    } catch { }
+                }
             }
+            if ($matched) { $found += [int]$proc.ProcessId }
         }
-        if ($matched) { $found += [int]$proc.ProcessId }
     }
     return $found
 }

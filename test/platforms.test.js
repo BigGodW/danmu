@@ -12,6 +12,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const { KuaishouFetcher } = require("../src/platforms/kuaishou");
+const {
+  KuaishouBrowserLogin,
+  KuaishouLoginError,
+} = require("../src/platforms/kuaishou-login");
 const { DouyinFetcher } = require("../src/platforms/douyin");
 const {
   decodeOpenid,
@@ -30,7 +34,7 @@ const {
   JS_DIR,
 } = require("../src/platforms/douyin-sign");
 const { resolvePlatform, PLATFORMS } = require("../src/platforms");
-const { summarizeBrowserError } = require("../src/platforms/browser");
+const { summarizeBrowserError, BrowserSession } = require("../src/platforms/browser");
 
 /* ------------------------------------------------------------------ */
 /* 平台注册表                                                          */
@@ -315,30 +319,22 @@ test("快手：缓存的 websocket 凭据不属于当前流时不回退", () => 
   // 用错流的缓存会「握手成功、心跳正常、一条弹幕都不推」，比直接失败更难排查。
   const fetcher = new KuaishouFetcher({ room: "r", config: {}, onEvent: () => {} });
   fetcher.liveStreamId = "STREAM_A";
-  fetcher.config.ws_url = "wss://livejs-ws.kuaishou.cn/group11";
-  fetcher.config.ws_token = "cached-token";
+  const url = "wss://livejs-ws.kuaishou.cn/group11";
+  const token = "cached-token";
+  fetcher.cachedWsInfo = { url, token, liveStreamId: "STREAM_B" };
 
   // 缓存属于别的流 → 拒绝回退
-  fetcher.config.ws_live_stream_id = "STREAM_B";
-  assert.strictEqual(
-    fetcher._fallbackWsInfo(fetcher.config.ws_url, fetcher.config.ws_token, false),
-    null,
-    "别的流的缓存不应被使用",
-  );
+  assert.strictEqual(fetcher._fallbackWsInfo(url, token, false), null, "别的流的缓存不应被使用");
 
   // 缓存属于当前流 → 允许回退
-  fetcher.config.ws_live_stream_id = "STREAM_A";
-  const info = fetcher._fallbackWsInfo(fetcher.config.ws_url, fetcher.config.ws_token, false);
+  fetcher.cachedWsInfo.liveStreamId = "STREAM_A";
+  const info = fetcher._fallbackWsInfo(url, token, false);
   assert.ok(info, "当前流的缓存应可用于兜底");
-  assert.strictEqual(info.url, "wss://livejs-ws.kuaishou.cn/group11");
-  assert.strictEqual(info.token, "cached-token");
+  assert.strictEqual(info.url, url);
+  assert.strictEqual(info.token, token);
 
   // 强制刷新时不回退
-  assert.strictEqual(
-    fetcher._fallbackWsInfo(fetcher.config.ws_url, fetcher.config.ws_token, true),
-    null,
-    "强制刷新时不应回退",
-  );
+  assert.strictEqual(fetcher._fallbackWsInfo(url, token, true), null, "强制刷新时不应回退");
 });
 
 test("快手：未开播的直播间给出明确提示，而不是笼统报错", async () => {
@@ -369,15 +365,13 @@ test("快手：收到推送帧才认为 websocket 地址正确", () => {
   assert.strictEqual(fetcher._wsGotFeedPush, true);
 });
 
-test("快手：凭据只在凭据文件里时也算已登录（打包版的关键路径）", () => {
-  // 回归：打包版的数据目录与源码目录分离，扫码登录后凭据先落在
-  // ks_creds.json，config.json 可能还没同步。只看 config 会误判成
-  // 「未登录」，从而无谓地拉起浏览器——而此时服务端正在风控拒绝会话。
-  const fs2 = require("node:fs");
+test("快手：config 与凭据文件里的旧 cookie+kww 不再被采纳", () => {
+  // 行为已改为「每次启动都从浏览器现取登录态，只在内存里保存」。
+  // 旧文件里的凭据可能是失效组合，继续读会绕过浏览器、触发风控。
   const os = require("node:os");
-  const dir = fs2.mkdtempSync(path.join(os.tmpdir(), "ks-creds-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ks-creds-"));
   const credsFile = path.join(dir, "ks_creds.json");
-  fs2.writeFileSync(
+  fs.writeFileSync(
     credsFile,
     JSON.stringify({ cookie: "did=web_abc", kww: "KWWSIGNATURE" }),
     "utf-8",
@@ -386,17 +380,14 @@ test("快手：凭据只在凭据文件里时也算已登录（打包版的关�
   try {
     const fetcher = new KuaishouFetcher({
       room: "r",
-      config: { creds_file: credsFile },
+      config: { cookie: "did=from_config", kww: "OLD_KWW", creds_file: credsFile },
       onEvent: () => {},
     });
-    assert.strictEqual(
-      fetcher._hasWsCredentials(),
-      true,
-      "凭据文件里的 cookie+kww 应被识别为已登录",
-    );
-    assert.strictEqual(fetcher.wsEnabled, true, "WebSocket 通道应可用");
+    assert.strictEqual(fetcher._hasWsCredentials(), false, "不应采纳任何文件里的旧凭据");
+    assert.strictEqual(fetcher.wsEnabled, false, "启动时应为未登录，等浏览器现取");
+    assert.strictEqual(fetcher.liveCredentials.cookie, "", "内存凭据初始应为空");
   } finally {
-    fs2.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -409,6 +400,146 @@ test("快手：只有 cookie 没有 kww 时不算已登录", () => {
   });
   assert.strictEqual(fetcher._hasWsCredentials(), false);
   assert.strictEqual(fetcher.wsEnabled, false);
+});
+
+test("快手：浏览器凭据只写内存，不写 config.json / ks_creds.json", () => {
+  const os = require("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ks-nopersist-"));
+  const configFile = path.join(dir, "config.json");
+  const credsFile = path.join(dir, "ks_creds.json");
+  const configText = JSON.stringify({ kuaishou: { note: "unchanged" } });
+  const credsText = JSON.stringify({ cookie: "old", kww: "OLD" });
+  fs.writeFileSync(configFile, configText, "utf-8");
+  fs.writeFileSync(credsFile, credsText, "utf-8");
+
+  try {
+    const fetcher = new KuaishouFetcher({
+      room: "r",
+      config: { config_path: configFile, creds_file: credsFile },
+      onEvent: () => {},
+    });
+    fetcher._setCredentials({
+      cookie: "did=from_browser",
+      kww: "BROWSER_KWW",
+      user_agent: "UA-BROWSER",
+    });
+
+    // 内存里立即可用
+    assert.strictEqual(fetcher.wsEnabled, true);
+    assert.strictEqual(fetcher.liveCredentials.cookie, "did=from_browser");
+    assert.strictEqual(fetcher._readKww(), "BROWSER_KWW");
+
+    // 两个文件都必须逐字不变
+    assert.strictEqual(fs.readFileSync(configFile, "utf-8"), configText, "config.json 不应被改写");
+    assert.strictEqual(fs.readFileSync(credsFile, "utf-8"), credsText, "ks_creds.json 不应被改写");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("快手：每次启动都从浏览器现取登录态，即使配置里有旧凭据", async () => {
+  let loginCalls = 0;
+  const fetcher = new KuaishouFetcher({
+    room: "r",
+    config: { cookie: "did=old", kww: "OLD_KWW" },
+    onEvent: () => {},
+  });
+  fetcher.getLiveStreamId = async () => "STREAM_A";
+  fetcher._loadGiftNames = async () => {};
+  fetcher._browserLogin = async () => {
+    loginCalls += 1;
+    fetcher._setCredentials({ cookie: "did=new", kww: "NEW_KWW", user_agent: "UA" });
+    return true;
+  };
+  fetcher._runWebsocket = async () => {};
+  fetcher._feedLoop = async () => {};
+  fetcher._closeBrowser = async () => {};
+
+  await fetcher.start();
+
+  assert.strictEqual(loginCalls, 1, "不应因 config 里有旧凭据而跳过浏览器登录");
+  assert.strictEqual(fetcher.liveCredentials.cookie, "did=new");
+  assert.strictEqual(fetcher.config.cookie, "did=old", "配置对象里的旧值不应被覆盖");
+});
+
+/** 假浏览器会话：记录导航、点登录、关闭次数。 */
+function fakeKssession() {
+  const calls = { open: 0, clickLogin: 0, close: 0 };
+  const session = {
+    calls,
+    launch: async () => {},
+    open: async () => {
+      calls.open += 1;
+    },
+    wait: async () => {},
+    evaluate: async () => {
+      calls.clickLogin += 1;
+      return true;
+    },
+    close: async () => {
+      calls.close += 1;
+    },
+  };
+  return session;
+}
+
+test("快手登录：已登录时直接取凭据，不弹二维码，取完关闭浏览器", async () => {
+  const session = fakeKssession();
+  const login = new KuaishouBrowserLogin({
+    room: "r",
+    sessionFactory: () => session,
+  });
+  login._resolveLiveStreamId = async () => "STREAM_A";
+  login._probeLogin = async () => ({ token: "TOKEN", cookie: "did=valid", result: 1 });
+  login.exportCredentials = async () => ({
+    cookie: "did=valid",
+    kww: "KWW",
+    user_agent: "UA",
+  });
+
+  const creds = await login.waitForLogin();
+
+  assert.strictEqual(creds.cookie, "did=valid");
+  assert.strictEqual(session.calls.open, 1, "应打开直播首页判断登录态");
+  assert.strictEqual(session.calls.clickLogin, 0, "已登录不应点「登录」弹二维码");
+  assert.strictEqual(session.calls.close, 1, "取到凭据后应关闭浏览器");
+  assert.strictEqual(login.isLoggedIn(), true);
+});
+
+test("快手登录：未登录时弹二维码扫码，取完关闭浏览器", async () => {
+  const session = fakeKssession();
+  const login = new KuaishouBrowserLogin({
+    room: "r",
+    sessionFactory: () => session,
+  });
+  login._resolveLiveStreamId = async () => "STREAM_A";
+  login._probeLogin = async () => ({ result: 2 }); // 未登录
+  login._waitUntilLoggedIn = async () => true; // 扫码成功
+  login.exportCredentials = async () => ({
+    cookie: "did=scanned",
+    kww: "KWW",
+    user_agent: "UA",
+  });
+
+  const creds = await login.waitForLogin();
+
+  assert.strictEqual(creds.cookie, "did=scanned");
+  assert.ok(session.calls.clickLogin > 0, "未登录应点「登录」弹出二维码");
+  assert.strictEqual(session.calls.close, 1, "取到凭据后应关闭浏览器");
+});
+
+test("快手登录：扫码超时也关闭浏览器，不留下常驻进程", async () => {
+  const session = fakeKssession();
+  const login = new KuaishouBrowserLogin({
+    room: "r",
+    sessionFactory: () => session,
+  });
+  login._resolveLiveStreamId = async () => "STREAM_A";
+  login._probeLogin = async () => ({ result: 2 });
+  login._waitUntilLoggedIn = async () => false; // 一直没扫码
+
+  await assert.rejects(() => login.waitForLogin(), KuaishouLoginError);
+  assert.strictEqual(session.calls.close, 1, "失败也要关掉浏览器（close 幂等）");
 });
 
 test("快手：网络故障只提示重试，不触发重新登录", async () => {
@@ -474,7 +605,7 @@ test("快手：重新登录会真正被调用（会话被拒时）", async () =>
   assert.strictEqual(called, 1);
 });
 
-test("快手：禁用自动登录时给出手动恢复路径", async () => {
+test("快手：禁用浏览器登录时给出开启路径", async () => {
   const events = [];
   const fetcher = new KuaishouFetcher({
     room: "r",
@@ -487,12 +618,33 @@ test("快手：禁用自动登录时给出手动恢复路径", async () => {
   const texts = events.filter((e) => e.kind === "system").map((e) => e.content);
   assert.ok(
     texts.some((t) => t.includes("browser_login=false")),
-    "应说明自动登录被禁用",
+    "应说明浏览器登录被禁用",
   );
   assert.ok(
-    texts.some((t) => t.includes("config.json")),
-    "应指明手动更新凭据的位置",
+    texts.some((t) => t.includes("browser_login 设为 true")),
+    "应告诉用户如何恢复（凭据只从浏览器现取）",
   );
+});
+
+test("浏览器：kww / UA 导出向页面传函数而非字符串脚本", async () => {
+  // 回归：实测 page.evaluate('() => {...}') 这种字符串形式在本环境返回 undefined，
+  // 导致 kww 一直为空、websocketinfo 恒 result=2——即使 profile 已登录也拿不到弹幕。
+  const received = [];
+  const session = new BrowserSession({ userDataDir: "dummy" });
+  session.page = {
+    evaluate: async (arg) => {
+      received.push(arg);
+      // 只有传函数才返回有效值，模拟 Playwright 的真实行为
+      return typeof arg === "function" ? "SIGNED" : undefined;
+    },
+  };
+
+  assert.strictEqual(await session.exportKww(), "SIGNED");
+  assert.strictEqual(await session.exportUserAgent(), "SIGNED");
+  assert.strictEqual(received.length, 2);
+  for (const arg of received) {
+    assert.strictEqual(typeof arg, "function", "evaluate 必须传函数，不能传字符串脚本");
+  }
 });
 
 test("浏览器：启动异常被精简成可行动的原因", () => {

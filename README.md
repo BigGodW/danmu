@@ -49,7 +49,7 @@ npm start
 ```bash
 npm start              # 启动后台
 npm run dev            # 带 --watch 的开发模式
-npm test               # 单元测试（104 项）
+npm test               # 单元测试（110 项）
 npm run test:browser   # 浏览器冒烟测试（真实 Chromium 跑一遍完整链路）
 npm run build:web      # 重新构建 Vue 看板
 npm run electron       # Electron 开发模式（不打包，直接起窗口）
@@ -84,27 +84,32 @@ npm run build:dir    # 只产出解包目录 dist/win-unpacked/（验证用，�
 `src/platforms/browser.js` 的 `resolveBrowserChannels()` 负责挑选：
 检测到 Playwright 自带 Chromium 就用自带的，否则依次尝试系统浏览器。
 
-#### ⚠️ 快手登录态不会自动跨「源码 / 打包」共享
+#### ⚠️ 快手登录态每次都从浏览器现取（不落盘）
 
-数据目录分开意味着：**源码版扫码登录得到的 cookie / kww 不会出现在打包版里**。
-而快手的弹幕**必须**登录才能抓（匿名请求 `websocketinfo` 恒返回 `result=2`），
-所以打包版首次运行会表现为「exe 版获取失败，npm start 正常」。
+快手的弹幕**必须**登录才能抓（匿名请求 `websocketinfo` 恒返回 `result=2`）。
+现在**每次启动快手房间都会拉起浏览器**，从会话里现取 cookie / kww，
+只保存在抓取器实例的内存里：
 
-两种解决方式：
+- **不读取** `config.json` 的 `kuaishou.cookie` / `kww`，也不读 `ks_creds.json`；
+- **不写入**这两个文件，`websocket token` 也只在内存里缓存；
+- 启动时不再从源码目录 / exe 同级目录迁移旧凭据；
+- 管理页不再提供「导入快手凭据」入口，后端也没有对应的导入接口——
+  登录态只能由程序自己拉起浏览器获取。
 
-1. **管理页手动导入**（推荐）：设置 → 快手登录态 → 填源码项目目录 → 点「导入快手凭据」。
-   也可以直接调接口：
-   ```bash
-   curl -X POST http://127.0.0.1:8787/api/kuaishou/import-credentials \
-     -H "Content-Type: application/json" \
-     -d '{"dir":"E:\\直播弹幕项目\\node-danmu"}'
-   ```
-   导入后**重启快手房间**生效（凭据在房间启动时读取）。
-2. **在打包版里重新扫码登录**：程序检测到没有登录态时会自动拉起浏览器，
-   扫一次码即可，凭据会写进打包版自己的数据目录。
+**保留浏览器 profile**（源码版 `.ks_profile`，打包版 `%APPDATA%\node-danmu\data\.ks_profile`）：
+每次启动房间都会拉起浏览器，先用 `websocketinfo` 判断登录态——已登录直接取凭据，
+未登录才点「登录」弹出二维码等你扫码；**取到凭据后浏览器立即关闭**，不留常驻进程。
+登录态由浏览器 profile 维持，下次启动通常能自动续用、无需重新扫码，
+而不是靠落盘的 cookie 文件。
+扫码时请点直播首页 `https://live.kuaishou.com/` 右上角的「登录」。
 
-启动时也会自动尝试从源码目录 / exe 同级目录导入已有凭据（仅在完全没有凭据时，
-不会覆盖已有的登录态）。
+**`kww` 签名头必须取到**：它是 `window.kwpsec.getData()` 现场生成的风控头，
+缺失时 `websocketinfo` 恒返回 `result=2`——表现就是「明明登录了却拿不到弹幕」。
+`src/platforms/browser.js` 里所有 `page.evaluate()` 都必须传**函数**，
+传字符串形式的 `"() => {...}"` 在本环境会返回 `undefined`，导致 kww 与 UA 都取不到。
+
+注意 profile 是**独占**的：源码版与打包版不能同时运行，否则后启动的一方
+会因 profile 被占用而打开浏览器失败。
 
 ### 打包注意事项
 
@@ -215,7 +220,8 @@ node-danmu/
 - **HTTP feed 通道降级为辅助**：只用来补充在线人数与拉取间隔。
   实测（2026-12）**所有房间**（游戏 / 秀场）的 feed 响应里 `liveStreamFeeds` 都是空数组，
   早期版本注释里写的「游戏直播间不走 feed 通道」已不成立。
-- 没有登录态时会自动拉起浏览器让你扫码；`kww` 风控签名头由浏览器现场生成。
+- 每次启动房间都会拉起浏览器从会话现取登录态（沿用 profile，通常免扫码）；
+  `kww` 风控签名头由浏览器现场生成，凭据只在内存里，不写配置文件。
 - **务必遵守的风控铁律**（移植后原样保留）：
   - 扫码登录要用直播首页 `https://live.kuaishou.com/`，**不要**用直播间页——直播间页流量大，会触发「请求过快」连二维码都不下发；
   - 探测 `websocketinfo` 必须走 Node 侧 HTTP，**不要**用浏览器网络栈；
@@ -226,7 +232,7 @@ node-danmu/
   group 号**随房间变化**且与 `liveStreamId` 绑定。用错 group 会
   「握手成功、心跳正常、一条弹幕都不推」。因此：
   - 只使用服务端当次下发的地址，不用配置里的历史缓存；
-  - 缓存的 `ws_token` / `ws_url` 连带记录 `ws_live_stream_id`，流不匹配就不回退；
+  - 缓存的 `ws_token` / `ws_url` 只在本次运行内存里，连带记录 `ws_live_stream_id`，流不匹配就不回退；
   - 连接后 45 秒没收到任何推送帧就主动断开重连，让重新取到的地址有机会纠正。
 - **WS 通道失效时的自动恢复**：
   | 失败原因 | 服务端返回 | 程序行为 |
@@ -235,8 +241,8 @@ node-danmu/
   | 网络异常 | 请求超时 / 连接失败 | 只提示会自动重试，**不会**弹浏览器打扰你 |
 
   登录在后台进行，不阻塞抓取；同一原因的提示 5 分钟内只出现一次，不会刷屏。
-  设了 `kuaishou.browser_login=false` 时改为提示手动路径——把 cookie 与 kww 更新到
-  `config.json` 的 `kuaishou` 节，程序会自动热重载并恢复。
+  设了 `kuaishou.browser_login=false` 时不再拉浏览器，会提示把该选项设为 `true`
+  后重启房间（凭据已无法从配置文件手动导入）。
 - **常见现象对照**：
   | 现象 | 成因 | 应对 |
   | --- | --- | --- |

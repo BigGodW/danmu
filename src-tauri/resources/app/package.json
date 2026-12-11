@@ -1,0 +1,89 @@
+{
+  "name": "node-danmu",
+  "version": "1.0.1",
+  "private": true,
+  "description": "多平台直播弹幕聚合：Node.js 抓取（抖音/快手/视频号）+ 实时看板 + 管理后台",
+  "main": "electron/main.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "electron": "electron .",
+    "test": "node --test",
+    "test:browser": "node test/browser-smoke.js",
+    "build:web": "npm --prefix web run build",
+    "build": "npm run build:web && electron-builder --win --x64",
+    "build:dir": "npm run build:web && electron-builder --win --x64 --dir",
+    "tauri:prepare": "node scripts/prepare-tauri.js",
+    "tauri:build": "npm run tauri:prepare && tauri build --target x86_64-pc-windows-gnu"
+  },
+  "dependencies": {
+    "playwright": "1.48.0",
+    "protobufjs": "^7.4.0",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.node.danmu",
+    "productName": "弹幕聚合后台",
+    "copyright": "Copyright © 2026",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "public/**/*",
+      "web/dist/**/*",
+      "package.json",
+      "!**/*.map",
+      "!**/node_modules/*/{test,__tests__,tests,example,examples,doc,docs}/**",
+      "!**/node_modules/*/*.{md,markdown,ts,flow}"
+    ],
+    "asarUnpack": [
+      "src/platforms/window.ps1",
+      "src/platforms/proto/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "弹幕聚合后台",
+      "deleteAppDataOnUninstall": false
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-便携版.${ext}"
+    },
+    "compression": "maximum",
+    "removePackageScripts": true,
+    "npmRebuild": false
+  }
+}

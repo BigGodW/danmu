@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "弹幕聚合后台",
+  "version": "1.0.1",
+  "identifier": "com.node.danmu.tauri",
+  "build": {
+    "frontendDist": "../public"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["../build/icon.ico"],
+    "resources": ["resources/app"],
+    "externalBin": ["binaries/danmaku-node"]
+  }
+}

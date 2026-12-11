@@ -223,7 +223,11 @@
   }
   .chip.active .chip-count { color: var(--c); background: color-mix(in srgb, var(--c) 12%, transparent); }
 
-  .events { flex: 1; overflow-y: auto; padding: 6px 0; scroll-behavior: smooth; }
+  /* 不用 scroll-behavior: smooth：平滑动画会被连续到达的新消息不断打断，
+     结果是永远停在半路。自动跟随改为直接贴底。
+     overflow-anchor: none：裁剪旧消息时由脚本手动补偿滚动位置，
+     避免浏览器滚动锚定再补一次造成跳动。 */
+  .events { flex: 1; overflow-y: auto; padding: 6px 0; overflow-anchor: none; }
   .events::-webkit-scrollbar, .room-list::-webkit-scrollbar { width: 8px; }
   .events::-webkit-scrollbar-thumb, .room-list::-webkit-scrollbar-thumb {
     background: var(--border); border-radius: 8px;
@@ -461,19 +465,6 @@
       </div>
       <div class="settings-hint">启用后，抓取到的弹幕会以 POST JSON 实时推送到该地址；保存后立即生效，无需重启抓取。</div>
       <div class="settings-status" id="fwdStatus">正在读取当前设置…</div>
-      <div class="settings-section">快手登录态</div>
-      <div class="field-row">
-        <label for="ksImportDir">源码目录</label>
-        <input id="ksImportDir" type="text" placeholder="E:\直播弹幕项目\node-danmu" spellcheck="false">
-      </div>
-      <div class="settings-hint">
-        快手的弹幕必须登录才能抓取（匿名会被服务端拒绝）。打包版与源码版的数据目录不同，
-        扫码登录得到的凭据不会自动带过去——在这里填源码项目目录，点「导入」即可复用。
-      </div>
-      <div class="field-row">
-        <button class="btn" id="ksImportBtn">导入快手凭据</button>
-        <span class="settings-status" id="ksImportStatus">—</span>
-      </div>
     </div>
     <div class="settings-footer">
       <button class="btn" id="cancelSettings">取消</button>
@@ -662,11 +653,6 @@ function dispatch(name, args) {
       }).then(s => s.error ? s : { ok: true, settings: s.forward, warning: s.warning });
     case 'get_events_for_export':
       return request('/api/export/preview?' + qs({ platforms: args[0], kinds: args[1] }));
-    case 'import_kuaishou_credentials':
-      return request('/api/kuaishou/import-credentials', {
-        method: 'POST',
-        body: JSON.stringify({ dir: args[0] }),
-      });
     default:
       return Promise.reject(new Error('未知接口 ' + name));
   }
@@ -711,20 +697,6 @@ function openSettings() {
       ? '当前生效：' + s.url + ' · 已发送 ' + (stats.sent || 0) + ' 条，失败 ' + (stats.failed || 0) + ' 条'
       : (s.enabled ? '配置已启用，等待事件' : '当前未启用转发');
   });
-  // 显示快手登录态状态——没登录就没法抓弹幕
-  request('/api/settings').then(s => {
-    const st = document.getElementById('ksImportStatus');
-    if (!st || !s || !s.config) return;
-    const ks = s.config.kuaishou || {};
-    const logged = !!(ks.cookie && ks.kww);
-    st.textContent = logged
-      ? '已登录（凭据已就绪）'
-      : '未登录——快手弹幕必须登录才能抓取';
-    if (!logged && !document.getElementById('ksImportDir').value) {
-      // 填个大概路径，用户改成自己实际的即可
-      document.getElementById('ksImportDir').placeholder = 'E:\\直播弹幕项目\\node-danmu';
-    }
-  }).catch(() => {});
 }
 function closeSettings() { settingsModal.classList.remove('open'); }
 function saveSettings() {
@@ -754,22 +726,6 @@ document.getElementById('closeSettings').onclick = closeSettings;
 document.getElementById('cancelSettings').onclick = closeSettings;
 document.getElementById('saveSettings').onclick = saveSettings;
 
-/* ---------- 导入快手登录凭据 ---------- */
-document.getElementById('ksImportBtn').onclick = () => {
-  const dir = document.getElementById('ksImportDir').value.trim();
-  const status = document.getElementById('ksImportStatus');
-  if (!dir) {
-    status.textContent = '请先填写源码项目目录';
-    return;
-  }
-  status.textContent = '正在导入…';
-  api('import_kuaishou_credentials', dir).then(res => {
-    if (!res) { status.textContent = '导入失败'; return; }
-    if (res.error) { status.textContent = res.error; toast('导入失败：' + res.error); return; }
-    status.textContent = '导入成功：' + res.source;
-    toast('快手凭据已导入，重启快手房间后生效');
-  });
-};
 settingsModal.addEventListener('click', e => {
   if (e.target === settingsModal) closeSettings();
 });
@@ -1074,11 +1030,32 @@ function renderRooms(data) {
 }
 
 /* ---------- 事件流 ---------- */
+/** 距底部小于该像素即视为「贴底」，新消息到达时继续自动跟随。 */
+const FOLLOW_THRESHOLD = 48;
+/** 用户是否停在底部：停在底部就跟随新消息，向上翻阅时不再抢滚动。 */
+let followBottom = true;
+
+/** 事件区当前是否已贴底。 */
+function isAtBottom () {
+  return eventsEl.scrollHeight - eventsEl.scrollTop - eventsEl.clientHeight <= FOLLOW_THRESHOLD;
+}
+
+/** 立即滚到最新一条（不做平滑动画，保证连续刷屏也能直接到底）。 */
+function scrollToBottom () {
+  eventsEl.scrollTop = eventsEl.scrollHeight;
+}
+
+/* 用户手动滚动时更新跟随状态：离开底部就暂停跟随，滚回底部自动恢复。 */
+eventsEl.addEventListener('scroll', () => {
+  followBottom = isAtBottom();
+}, { passive: true });
+
 function appendEvents(list) {
   if (!list || !list.length) return;
   const empty = eventsEl.querySelector('.empty');
   if (empty) empty.remove();
-  const atBottom = eventsEl.scrollTop + eventsEl.clientHeight >= eventsEl.scrollHeight - 48;
+  // 追加前的位置决定要不要跟随：先记住，别等追加完再判断（高度已经变了）
+  const keepAtBottom = followBottom || isAtBottom();
   for (const e of list) {
     const pk = pkey(e.platform);
     const pName = PLATFORM_NAME[pk] || e.platform || '';
@@ -1101,8 +1078,18 @@ function appendEvents(list) {
     eventCount++;
   }
   document.getElementById('kpiTotal').textContent = eventCount;
-  while (eventsEl.children.length > 2000) eventsEl.removeChild(eventsEl.firstChild);
-  if (atBottom) eventsEl.scrollTop = eventsEl.scrollHeight;
+  // 超出上限时移除最旧的一条，并按移除的高度补偿滚动位置，画面不跳动
+  let removed = 0;
+  while (eventsEl.children.length > 2000) {
+    const first = eventsEl.firstChild;
+    removed += first.offsetHeight;
+    eventsEl.removeChild(first);
+  }
+  if (removed) eventsEl.scrollTop += removed;
+  if (keepAtBottom) {
+    scrollToBottom();
+    followBottom = true;
+  }
 }
 
 /* 过滤切换时同步显示/隐藏已有事件 */
